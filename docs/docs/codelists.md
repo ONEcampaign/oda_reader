@@ -10,7 +10,7 @@ returns a `CodelistSnapshot` carrying a pandas DataFrame and the raw bytes it wa
 Which function you call depends on the codelist. Provider and recipient codes come from
 `fetch_codelists`. Purpose codes, channels of delivery, markers and twenty others come from
 `fetch_code_categories`. Provider agencies come from `fetch_provider_agencies`.
-[Codelist ID Reference](codelist-ids.md) maps all 26 ids to their contract.
+`SUPPORTED_CODELIST_IDS` and `SUPPORTED_CATEGORY_IDS` list the ids each function accepts. They are defined in the [`oda_reader.codelists` source](https://github.com/ONEcampaign/oda_reader/blob/main/src/oda_reader/codelists).
 
 ## Getting a snapshot
 
@@ -239,19 +239,15 @@ snapshot = parse_codelists(
 `fetched_at` must be timezone-aware, and `raw` must not be empty. `parse_code_categories` and
 `parse_provider_agencies` do the same for their own payloads.
 
-See the [exception reference](codelists-reference.md#exceptions) for which failure raises what.
+The exceptions are defined in [`exceptions.py`](https://github.com/ONEcampaign/oda_reader/blob/main/src/oda_reader/exceptions.py).
 
 ## How often to fetch
 
 These codelists change a handful of times a year. Fetch once a day at most, persist the result, and
 read from that on subsequent runs. A `fetch_codelists` call inside a per-partition loop is a bug.
 
-Requests to the OECD host go through the package-wide rate limiter. See
-[Caching & Performance](caching.md) to configure it.
+Requests to the OECD host go through the package-wide rate limiter, `API_RATE_LIMITER`, which allows 20 calls per 60 seconds. Set its `max_calls` and `period` to change that.
 
 ## Next
 
-- **[Codelists Reference](codelists-reference.md)** - Signatures, frame columns, and the exception
-  contract
-- **[Codelist ID Reference](codelist-ids.md)** - All 26 OECD ids, their names, and which contract
-  covers them
+- **[`oda_reader.codelists` source](https://github.com/ONEcampaign/oda_reader/blob/main/src/oda_reader/codelists)** - Signatures, frame columns, and the codelist ids each function accepts

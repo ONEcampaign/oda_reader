@@ -23,6 +23,8 @@ ODA Reader eliminates these headaches. It provides a unified Python interface th
 
 **Built for researchers, analysts, and developers** who need reliable, programmatic access to ODA data without fighting infrastructure.
 
+The [Development Finance Observatory](https://developmentfinance.org) reads OECD CRS and DAC data through ODA Reader in its pipelines.
+
 ## Quick example
 
 ```python
@@ -41,6 +43,5 @@ us_uk_data = download_dac1(
 
 ## Next steps
 
-- [Why ODA Reader](why-oda-reader.md): Understand the rationale and compare to alternatives
 - [Getting Started](getting-started.md): Install and run your first queries in 5 minutes
 - [Datasets Overview](datasets.md): Learn about the 7 available datasets
