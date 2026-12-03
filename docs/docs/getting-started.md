@@ -115,6 +115,10 @@ When you ran these examples:
 1. **Rate limiting was applied**: Automatic pauses prevent you from hitting API limits
 1. **Schema translation happened**: Codes were converted to .Stat format for compatibility
 
+## Cache
+
+ODA Reader caches API responses, processed DataFrames, and bulk files in a per-user directory, so repeated queries read from disk. `get_cache_dir()` returns the path, which ends in `v1/oda-reader/<version>`, so each package version has its own cache. To move the cache, set `ODA_READER_CACHE_DIR` before importing `oda_reader` or call `set_cache_dir(path)`. `clear_cache()` empties the cache. With `offline=True`, a bulk reader makes no network request. It reads from the cache, or raises `BulkFileNotCachedError` if the file is not cached. All of these names import from `oda_reader`.
+
 ## Next steps
 
 Now that you've downloaded your first datasets, explore:
@@ -122,7 +126,6 @@ Now that you've downloaded your first datasets, explore:
 - **[Datasets Overview](datasets.md)**: Learn about all 7 available datasets and when to use each
 - **[Filtering Data](filtering.md)**: Discover available filters and build complex queries
 - **[Bulk Downloads](bulk-downloads.md)**: Download full datasets efficiently for large-scale analysis
-- **[Caching & Performance](caching.md)**: Manage cache and configure rate limiting
 
 ## Troubleshooting
 

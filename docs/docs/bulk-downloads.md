@@ -26,13 +26,13 @@ For large-scale analysis, bulk downloads are faster and more reliable than repea
 ## How ODA Reader fetches bulk files
 
 OECD publishes the bulk files on `webfs-dcd.oecd.org`. ODA Reader downloads each file whole,
-keeps a local copy in the [bulk file cache](caching.md#bulk-file-cache) and answers every query
+keeps a local copy in the [bulk file cache](getting-started.md#cache) and answers every query
 from that copy. It never reads a bulk file remotely.
 
 Before a download, ODA Reader sends one single-byte request to read the file's version token
 (its `ETag`, or `Last-Modified` when no `ETag` is sent). It downloads the file only when it has
 no copy, when the token has changed, or when the copy is past its 90-day TTL. Otherwise it reads
-the copy it has. See [Cache invalidation on republish](caching.md#cache-invalidation-on-republish).
+the copy it has.
 
 OECD may change bulk file names, for example by adding a timestamp. ODA Reader does not hard-code
 them. On each online read it looks up the current file name in the SDMX dataflow annotations,
@@ -144,7 +144,7 @@ print(f"Total commitments: ${education_amount/1e9:.1f}B")
 By default, bulk downloads are cached on disk so a second call returns
 instantly. You don't need `use_raw_cache=False` just to pick up an OECD
 republish. The cache detects that on its own and refetches (see
-[Cache invalidation on republish](caching.md#cache-invalidation-on-republish)).
+[How ODA Reader fetches bulk files](#how-oda-reader-fetches-bulk-files)).
 Reach for `use_raw_cache=False` when you want to skip the cache outright, for
 example in a CI job that should always hit the network:
 
@@ -158,8 +158,7 @@ on-disk caching is skipped. This flag is available on `bulk_download_crs`,
 `download_crs_file`, `bulk_download_dac1`, `bulk_download_dac2a`,
 `bulk_download_dac2b`, and `bulk_download_multisystem`.
 
-See [Caching & Performance](caching.md#bulk-file-cache) for how the bulk
-cache is managed (TTL, expiry, integrity validation).
+See [Cache](getting-started.md#cache) for where the cache lives and how to clear it.
 
 ## Year-specific CRS files
 
@@ -483,7 +482,7 @@ on `donor_code` will raise a `KeyError` if you point it at
 `download_crs_file()` output instead, and vice versa with `DonorCode`.
 Check `df.columns` after switching between the two.
 
-See [Schema Translation](schema-translation.md) for detailed comparison.
+The column names for each file are in [`bulk_columns.py`](https://github.com/ONEcampaign/oda_reader/blob/main/src/oda_reader/schemas/bulk_columns.py).
 
 ### `bulk_download_dac1()` uses paired code and label columns
 
@@ -584,8 +583,7 @@ delete the download afterwards. The registered copy does not expire. Online
 reads keep serving it until OECD publishes a new version of the file.
 `bulk_download_crs(offline=True)` reads it with no network request. A CRS year file registers with `url=` and reads
 offline through `bulk_download_parquet(url=..., offline=True)`. See
-[Registered files](caching.md#registered-files) and
-[Reading offline](caching.md#reading-offline).
+[Cache](getting-started.md#cache).
 
 `dataset` takes one of these names:
 
@@ -630,9 +628,9 @@ Keep API requests bounded by time period and filters. Bulk files and API
 responses use different schemas. The DAC1 API omits the bulk-file `PART`
 dimension.
 
-**Column names don't match examples**: You're likely comparing bulk downloads (.Stat schema) to API downloads, or comparing `bulk_download_crs()` output to `download_crs_file()` output. See the column-casing difference above, and [Schema Translation](schema-translation.md) for the API-vs-bulk comparison.
+**Column names don't match examples**: You're likely comparing bulk downloads (.Stat schema) to API downloads, or comparing `bulk_download_crs()` output to `download_crs_file()` output. See the column-casing difference above, and the [schema modules](https://github.com/ONEcampaign/oda_reader/blob/main/src/oda_reader/schemas) for the API-vs-bulk column mappings.
 
-**File not found / 404 errors**: Bulk-download URLs are stable, so a routine OECD republish doesn't cause this (see [Caching & Performance](caching.md#cache-invalidation-on-republish) for how a republish is detected instead). A 404 here usually means the specific dataflow version was retired. ODA Reader re-resolves the URL and retries once automatically when that happens. If it still fails, older CRS year-specific files use grouped years (e.g., "1995-99"), so check which grouping includes your target year.
+**File not found / 404 errors**: Bulk-download URLs are stable, so a routine OECD republish doesn't cause this (see [How ODA Reader fetches bulk files](#how-oda-reader-fetches-bulk-files) for how a republish is detected instead). A 404 here usually means the specific dataflow version was retired. ODA Reader re-resolves the URL and retries once automatically when that happens. If it still fails, older CRS year-specific files use grouped years (e.g., "1995-99"), so check which grouping includes your target year.
 
 **`BulkPayloadCorruptError`**: The OECD's bulk endpoint occasionally serves a
 truncated or malformed file (a bad zip, or a bare parquet file that fails to
@@ -642,6 +640,5 @@ never replaces the cached copy, so the next call cleanly re-downloads. Retry the
 
 ## Next steps
 
-- **[Caching & Performance](caching.md)** - Understand how bulk downloads are cached
-- **[Schema Translation](schema-translation.md)** - Learn about .Stat vs. API schema differences
+- **[Getting Started](getting-started.md#cache)** - Where the cache lives and how to clear it
 - **[Filtering Data](filtering.md)** - Apply filters to bulk downloaded data using pandas
