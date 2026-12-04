@@ -8,7 +8,7 @@ ODA Reader provides simple Python functions to download OECD DAC data. This page
 
 ## Installation
 
-Install ODA Reader from PyPI with uv:
+Add ODA Reader to a uv project. `uv add` runs inside a project, so run `uv init` first in a new folder:
 
 ```bash
 uv add oda-reader
