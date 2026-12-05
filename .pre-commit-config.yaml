@@ -130,7 +130,7 @@ repos:
   # .github/workflows/prose.yml and .claude/settings.json pin.
   # ---------------------------------------------------------------------------
   - repo: https://github.com/ONEcampaign/ci-tools
-    rev: 33dd0dede1f03b85d8b9b6c815fd71d36c9dc85c # frozen: prose-v0.2.1
+    rev: 2de5684b558c608e27dccd01c7c960efa5403d72 # frozen: prose-v0.3.0
     hooks:
       - id: prose
 
