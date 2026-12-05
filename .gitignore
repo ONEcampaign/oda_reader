@@ -167,7 +167,8 @@ cython_debug/
 .ruff_cache/
 
 # AI assistants
-.claude/
+.claude/*
+!.claude/settings.json
 CLAUDE.md
 AGENTS.md
 

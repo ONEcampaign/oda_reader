@@ -125,6 +125,16 @@ repos:
       - id: actionlint
 
   # ---------------------------------------------------------------------------
+  # Prose in Markdown, docstrings and comments (.vale.ini). Runs Vale on the lines
+  # a commit adds and prints its warnings. Keep the rev on the ci-tools commit that
+  # .github/workflows/prose.yml and .claude/settings.json pin.
+  # ---------------------------------------------------------------------------
+  - repo: https://github.com/ONEcampaign/ci-tools
+    rev: 33dd0dede1f03b85d8b9b6c815fd71d36c9dc85c # frozen: prose-v0.2.1
+    hooks:
+      - id: prose
+
+  # ---------------------------------------------------------------------------
   # Markdown formatting (GFM + front matter)
   # ---------------------------------------------------------------------------
   - repo: https://github.com/hukkin/mdformat

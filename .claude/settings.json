@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v uvx >/dev/null 2>&1 || { echo 'prose: install uv (https://docs.astral.sh/uv/) to check prose as Claude edits' >&2; exit 1; }; uvx -q --from git+https://github.com/ONEcampaign/ci-tools@33dd0dede1f03b85d8b9b6c815fd71d36c9dc85c prose-vale claude-hook",
+            "timeout": 120
+          }
+        ]
+      }
+    ]
+  }
+}
