@@ -170,3 +170,12 @@ cython_debug/
 .claude/
 CLAUDE.md
 AGENTS.md
+
+# Vale styles installed by `vale sync` from the package in .vale.ini. The Local
+# vocabulary belongs to this repository.
+/.vale/styles/*
+!/.vale/styles/config/
+/.vale/styles/config/*
+!/.vale/styles/config/vocabularies/
+/.vale/styles/config/vocabularies/*
+!/.vale/styles/config/vocabularies/Local/

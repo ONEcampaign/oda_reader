@@ -1,0 +1,27 @@
+# Comments on prose a pull request adds, through the reusable workflows in
+# ONEcampaign/ci-tools: Vale on the lines it adds, and its title and body. Running
+# this workflow by hand reports alert counts per rule across the repository.
+name: Prose
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+  checks: write
+
+jobs:
+  prose:
+    uses: ONEcampaign/ci-tools/.github/workflows/prose.yml@2d2374e73d350cb08f80e50e465b085855685e5d # prose-v0.1.0
+    with:
+      mode: ${{ github.event_name == 'workflow_dispatch' && 'report' || 'review' }}
+      vale-version: "3.29.0"
+
+  pr-text:
+    if: github.event_name == 'pull_request'
+    uses: ONEcampaign/ci-tools/.github/workflows/pr-text.yml@2d2374e73d350cb08f80e50e465b085855685e5d # prose-v0.1.0
+    with:
+      vale-version: "3.29.0"
