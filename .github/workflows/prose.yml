@@ -15,13 +15,13 @@ permissions:
 
 jobs:
   prose:
-    uses: ONEcampaign/ci-tools/.github/workflows/prose.yml@2de5684b558c608e27dccd01c7c960efa5403d72 # prose-v0.3.0
+    uses: ONEcampaign/ci-tools/.github/workflows/prose.yml@abcbb7fc60062afc7aebaa6bdd0571b603043310 # prose-v0.3.2
     with:
       mode: ${{ github.event_name == 'workflow_dispatch' && 'report' || 'review' }}
       vale-version: "3.29.0"
 
   pr-text:
     if: github.event_name == 'pull_request'
-    uses: ONEcampaign/ci-tools/.github/workflows/pr-text.yml@2de5684b558c608e27dccd01c7c960efa5403d72 # prose-v0.3.0
+    uses: ONEcampaign/ci-tools/.github/workflows/pr-text.yml@abcbb7fc60062afc7aebaa6bdd0571b603043310 # prose-v0.3.2
     with:
       vale-version: "3.29.0"

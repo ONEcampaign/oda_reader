@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "command -v uvx >/dev/null 2>&1 || exit 0; uvx -q --from git+https://github.com/ONEcampaign/ci-tools@2de5684b558c608e27dccd01c7c960efa5403d72 prose-vale claude-pre",
+            "command": "command -v uvx >/dev/null 2>&1 || exit 0; uvx -q --from git+https://github.com/ONEcampaign/ci-tools@abcbb7fc60062afc7aebaa6bdd0571b603043310 prose-vale claude-pre",
             "timeout": 60
           }
         ]
@@ -18,7 +18,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "command -v uvx >/dev/null 2>&1 || { echo 'prose: install uv (https://docs.astral.sh/uv/) to check prose as Claude edits' >&2; exit 1; }; uvx -q --from git+https://github.com/ONEcampaign/ci-tools@2de5684b558c608e27dccd01c7c960efa5403d72 prose-vale claude-hook",
+            "command": "command -v uvx >/dev/null 2>&1 || { echo 'prose: install uv (https://docs.astral.sh/uv/) to check prose as Claude edits' >&2; exit 1; }; uvx -q --from git+https://github.com/ONEcampaign/ci-tools@abcbb7fc60062afc7aebaa6bdd0571b603043310 prose-vale claude-hook",
             "timeout": 120
           }
         ]
