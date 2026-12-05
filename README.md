@@ -861,6 +861,11 @@ uv run ty check src/oda_reader
 uv run pytest -m "not integration"
 ```
 
+The pre-commit hooks include a prose check, which runs [Vale](https://vale.sh) with
+the house rules in `.vale.ini` on the lines each commit adds and prints what it
+finds. Claude Code runs the same check after each edit, through the hook in
+`.claude/settings.json`, and corrects what it finds.
+
 ### Releasing
 
 Releases are published to [PyPI](https://pypi.org/project/oda_reader/)
