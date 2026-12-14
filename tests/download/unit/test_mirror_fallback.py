@@ -485,7 +485,7 @@ class TestChallengedProbe:
     def test_legacy_reader_reads_the_mirror_copy(self, net, mocker, cached):
         """A challenged probe reaches the cache through the public URL resolver."""
         mocker.patch.object(
-            download_tools, "_resolve_bulk_file_url", return_value=_OECD_URL
+            download_tools, "_resolve_bulk_file", return_value=(_OECD_URL, None)
         )
         if cached:
             _cache_from_oecd(net, '"oecd-1"', days_ago=2)
@@ -592,7 +592,7 @@ class TestUncachedRead:
 def test_re_resolve_after_a_404_passes_its_refused_probe_on(net, mocker):
     """A retired URL's re-resolve probes the new URL; its refusal reaches the cache."""
     mocker.patch.object(
-        download_tools, "_resolve_bulk_file_url", return_value=_OECD_URL
+        download_tools, "_resolve_bulk_file", return_value=(_OECD_URL, None)
     )
     _cache_from_oecd(net, '"oecd-1"', days_ago=2)
     net.publish()
@@ -624,7 +624,7 @@ def test_probe_refused_with_403_or_429_counts_as_refused(net, status, refused):
 @pytest.mark.unit
 def test_legacy_reader_reads_the_mirror_copy_after_plain_403s(net, mocker):
     mocker.patch.object(
-        download_tools, "_resolve_bulk_file_url", return_value=_OECD_URL
+        download_tools, "_resolve_bulk_file", return_value=(_OECD_URL, None)
     )
     _cache_from_oecd(net, '"oecd-1"', days_ago=2)
     net.publish()
@@ -647,7 +647,7 @@ class TestUnchallengedProbe:
     )
     def test_failed_probe_leaves_the_mirror_alone(self, net, mocker, failure):
         mocker.patch.object(
-            download_tools, "_resolve_bulk_file_url", return_value=_OECD_URL
+            download_tools, "_resolve_bulk_file", return_value=(_OECD_URL, None)
         )
         _cache_from_oecd(net, '"oecd-1"', days_ago=2)
         net.publish(checked_at=datetime.now(UTC) - timedelta(days=1))
