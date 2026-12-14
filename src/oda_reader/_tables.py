@@ -414,7 +414,7 @@ def label_release(dataset: ScanDataset, *, refresh: bool = False) -> str | None:
     The id, such as ``"v20260803"`` or ``"v20260803-1"`` for a same-day
     republish, is read with one request for the dataflow annotations. Nothing
     is requested from the file host or downloaded. OECD can rewrite the file
-    without changing the label; `release` names the bytes.
+    without changing the label. `release` names the bytes.
 
     Args:
         dataset: ``"dac1"``, ``"dac2a"``, ``"dac2b"``, ``"crs"`` or
