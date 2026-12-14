@@ -1061,6 +1061,22 @@ class TestGetBulkFileUrl:
         assert (url, version) == (RESOLVED_URL, expected)
         probe.assert_called_once_with(RESOLVED_URL)
 
+    @pytest.mark.parametrize("bypass", [False, True])
+    def test_bypass_reaches_version_discovery(self, mocker, bypass):
+        """A bypassed annotation lookup also bypasses the cached latest version."""
+        mocker.patch(
+            "oda_reader.download.download_tools._get_response_text",
+            return_value=(200, _annotation_xml(LABEL, RESOLVED_URL), False),
+        )
+        discover = mocker.patch(
+            "oda_reader.download.download_tools.discover_latest_version",
+            return_value="1.7",
+        )
+
+        get_bulk_file_url(FLOW_URL, LABEL, bypass_annotation_cache=bypass)
+
+        assert discover.call_args.kwargs == {"refresh": bypass}
+
 
 @pytest.mark.unit
 class TestParseExtResourcesRealFixtures:
@@ -2581,21 +2597,3 @@ class TestLazyIteratorCorruptionEviction:
         combined = pd.concat(chunks, ignore_index=True)
         assert len(combined) == 2
         assert combined["col1"].tolist() == [1, 4]
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("bypass", [False, True])
-def test_bulk_file_resolution_passes_bypass_to_version_discovery(mocker, bypass):
-    """A bypassed annotation lookup also bypasses the cached latest version."""
-    mocker.patch(
-        "oda_reader.download.download_tools._get_response_text",
-        return_value=(200, _annotation_xml(LABEL, RESOLVED_URL), False),
-    )
-    discover = mocker.patch(
-        "oda_reader.download.download_tools.discover_latest_version",
-        return_value="1.7",
-    )
-
-    get_bulk_file_url(FLOW_URL, LABEL, bypass_annotation_cache=bypass)
-
-    assert discover.call_args.kwargs == {"refresh": bypass}
