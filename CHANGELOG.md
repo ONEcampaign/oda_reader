@@ -1,6 +1,6 @@
 # Changelog for oda_reader
 
-## 1.17.0 (2026-11-02)
+## 1.17.0 (2026-12-14)
 
 - **Falls back to a mirror of the bulk files when OECD's file server refuses a download.** A
   Cloudflare challenge, a 403 or a 429 (once the retries are spent) on a download or a version
