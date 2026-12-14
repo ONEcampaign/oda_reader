@@ -3,7 +3,8 @@
 For each dataset in ``BULK_DATASETS`` the script resolves OECD's bulk-file
 URL and probes its version token. When the token matches the manifest entry
 and the bucket holds the entry's object at its recorded size, it stamps the
-entry's ``checked_at`` and ``label_release``. Otherwise it downloads the file
+entry's ``checked_at`` and ``label_release``, and fills its ``last_modified``
+from the probe when the entry lacks one. Otherwise it downloads the file
 from OECD, checks that it is a whole zip or parquet file, uploads it to
 ``oecd/<dataset>/<sha256><ext>`` unless the bucket already holds it, and
 replaces the entry.
@@ -14,7 +15,7 @@ last 24 hours.
 One run at a time holds the lease ``locks/oecd-refresh.json``, outside the
 prefix the Worker serves. A run takes it with a conditional write and exits 1
 without touching the bucket while another run's lease is live. A lease expires
-six hours after it was taken, and a run that finds an expired or released
+two hours after it was taken, and a run that finds an expired or released
 lease takes it over. The manifest is published only if it still has the ETag
 read at the start of the run; otherwise the run exits 1 without publishing or
 pruning.
@@ -57,7 +58,7 @@ from urllib.parse import urlsplit
 
 from oda_reader.download.download_tools import (
     BULK_DATASETS,
-    _fetch_revalidation_token,
+    _probe_bulk_file,
     _resolve_bulk_file,
     _stream_to_file,
 )
@@ -83,7 +84,7 @@ ATTRIBUTION = (
 )
 DEFAULT_BUCKET = "developmentfinance-bulk"
 LOCK_KEY = "locks/oecd-refresh.json"
-LOCK_TTL = timedelta(hours=6)
+LOCK_TTL = timedelta(hours=2)
 # An object written this recently may belong to a run still in progress.
 PRUNE_MIN_AGE = timedelta(hours=24)
 
@@ -302,7 +303,8 @@ def _refresh_dataset(
     )
     current = files.get(url)
 
-    probed = _fetch_revalidation_token(url)
+    probe = _probe_bulk_file(url)
+    probed = probe.token
     if probed is None:
         raise RefreshError(f"OECD sent no version token for {url}.")
 
@@ -310,7 +312,12 @@ def _refresh_dataset(
         stored = _stored_size(client, bucket=bucket, key=current.object)
         if stored == current.size:
             files[url] = dataclasses.replace(
-                current, label_release=label_release, checked_at=_now()
+                current,
+                label_release=label_release,
+                checked_at=_now(),
+                last_modified=_backfilled_last_modified(
+                    dataset, current, probe.last_modified
+                ),
             )
             logger.info(f"{dataset}: unchanged at {probed}; stamped checked_at.")
             return None
@@ -329,15 +336,15 @@ def _refresh_dataset(
     extension = _extension(url)
     with tempfile.TemporaryDirectory(prefix="oda-mirror-") as tmp:
         path = Path(tmp) / f"download{extension}"
-        validator = _stream_to_file(url, _DOWNLOAD_HEADERS, path)
-        if validator is None:
+        delivery = _stream_to_file(url, _DOWNLOAD_HEADERS, path)
+        if delivery is None or delivery.version is None:
             raise RefreshError(
                 f"OECD served {url} with neither ETag nor Last-Modified."
             )
-        token = validator.version
+        token = delivery.version
         # `_stream_to_file` takes the kind from `_response_validator`, which
         # yields only "etag" or "last_modified".
-        token_kind = typing.cast(TokenKind, validator.version_kind)
+        token_kind = typing.cast(TokenKind, delivery.version_kind)
         validate_payload_or_raise(path)
         sha256 = file_sha256(path)
         size = path.stat().st_size
@@ -379,10 +386,30 @@ def _refresh_dataset(
         size=size,
         sha256=sha256,
         checked_at=started,
+        last_modified=delivery.last_modified,
     )
     logger.info(f"{dataset}: mirror now holds {token} for {url}.")
     keep = frozenset({key, *(e.object for e in previous.values())})
     return _Replacement(dataset=dataset, keep=keep)
+
+
+def _backfilled_last_modified(
+    dataset: str, current: MirrorFile, probed: str | None
+) -> str | None:
+    """The ``last_modified`` an unchanged entry keeps after a probe.
+
+    An entry without one takes the probe's. An entry with one keeps it,
+    since an unchanged token means unchanged bytes, and a probe that
+    disagrees is logged.
+    """
+    if current.last_modified is None:
+        return probed
+    if probed is not None and probed != current.last_modified:
+        logger.warning(
+            f"{dataset}: OECD now sends Last-Modified {probed!r} for token "
+            f"{current.token}; keeping the recorded {current.last_modified!r}."
+        )
+    return current.last_modified
 
 
 def _confirm_object(client: S3Client, *, bucket: str, key: str, size: int) -> None:

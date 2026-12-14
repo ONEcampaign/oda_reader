@@ -53,6 +53,9 @@ _OBJECT_KEY_RE = re.compile(
     r"oecd/[A-Za-z0-9_-]+/(?P<sha256>[0-9a-f]{64})(?:\.[A-Za-z0-9]+)*"
 )
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
+# An annotation label's release id: `v20260803`, or `v20260803-1` for a
+# same-day republish.
+_RELEASE_ID_RE = re.compile(r"v(?P<date>\d{8})(?:-(?P<n>\d+))?")
 _TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
 # The header a file host's version token came from, ETag or else Last-Modified.
@@ -84,6 +87,9 @@ class MirrorFile:
         size: The file's size in bytes.
         sha256: The file's SHA-256, lowercase hex.
         checked_at: The last time the refresher saw OECD serve *token*.
+        last_modified: OECD's raw ``Last-Modified`` header for these bytes,
+            or None when the refresher has not recorded it. A reader reports
+            its date as the copy's ``published`` date.
     """
 
     token: str
@@ -93,6 +99,7 @@ class MirrorFile:
     size: int
     sha256: str
     checked_at: datetime
+    last_modified: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -193,9 +200,11 @@ def mirror_url_validator(*, base: str) -> Callable[[str], None]:
 def parse_manifest(text: str | bytes) -> MirrorManifest:
     """Parse and validate manifest JSON.
 
-    Every documented field must be present with its documented type. Fields
-    the schema does not name are ignored, so a later writer can add one
-    without breaking this reader. A breaking change bumps ``schema``.
+    Every documented field must be present with its documented type, except
+    an entry's ``last_modified``, which may be missing or null. Its value is
+    kept as OECD sent it and not parsed as a date. Fields the schema does
+    not name are ignored, so a later writer can add one without breaking
+    this reader. A breaking change bumps ``schema``.
 
     Raises:
         MirrorManifestError: If the JSON is malformed, the schema is not
@@ -241,6 +250,7 @@ def dump_manifest(manifest: MirrorManifest) -> str:
                 "size": entry.size,
                 "sha256": entry.sha256,
                 "checked_at": _format_timestamp(entry.checked_at),
+                "last_modified": entry.last_modified,
             }
             for url, entry in manifest.files.items()
         },
@@ -267,6 +277,11 @@ def _parse_file(url: str, raw: object) -> MirrorFile:
         raise MirrorManifestError(
             f"Manifest {where} needs label_release as a string or null."
         )
+    last_modified = raw.get("last_modified")
+    if not isinstance(last_modified, str | None):
+        raise MirrorManifestError(
+            f"Manifest {where} needs last_modified as a string or null."
+        )
     size = _field(raw, "size", int, where=where)
     if isinstance(size, bool) or size < 0:
         raise MirrorManifestError(f"Manifest {where} has invalid size {size!r}.")
@@ -289,6 +304,7 @@ def _parse_file(url: str, raw: object) -> MirrorFile:
         size=size,
         sha256=sha256,
         checked_at=_parse_timestamp(raw, "checked_at", where=where),
+        last_modified=last_modified,
     )
 
 
@@ -462,6 +478,53 @@ def mirror_token_stands(record: dict | None, m: MirrorFile) -> bool:
     return record is None or (
         not holds_mirror_copy(record, m) and mirror_may_replace(record, m, None)
     )
+
+
+def warn_if_mirror_lags(m: MirrorFile, label_release: str | None, *, url: str) -> None:
+    """Log a warning when the mirror's copy *m* is of an older release than OECD's.
+
+    Called where the mirror's token stands in for OECD's because OECD
+    refused the version probe, so no token comparison could run. *m*'s
+    ``label_release`` is set against *label_release*, the id OECD's
+    annotation names now. The warning is logged when the mirror's id is the
+    older one, or when either id is not of the form ``vYYYYMMDD`` or
+    ``vYYYYMMDD-N``. Nothing is logged when either id is None, or when the
+    mirror's is the same or newer, since the annotation may come from a
+    cache older than the manifest. The function makes no request and does
+    not raise.
+
+    Args:
+        m: The manifest entry standing in for OECD's file.
+        label_release: The release id in OECD's annotation label, or None.
+        url: The OECD URL of the file, for the message.
+    """
+    mirrored = m.label_release
+    if mirrored is None or label_release is None:
+        return
+    mirrored_key = _release_key(mirrored)
+    announced_key = _release_key(label_release)
+    if mirrored_key is None or announced_key is None:
+        logger.warning(
+            f"The bulk-file mirror's copy of {url} is release {mirrored!r}, and "
+            f"OECD's annotation names {label_release!r}. One is not a release id, "
+            "so the mirror may lag OECD. The mirror last saw OECD serve its copy "
+            f"at {m.checked_at:%Y-%m-%d %H:%M} UTC."
+        )
+    elif mirrored_key < announced_key:
+        logger.warning(
+            f"The bulk-file mirror's copy of {url} is release {mirrored}, older "
+            f"than the {label_release} OECD's annotation names; the mirror has not "
+            "caught up yet. It last saw OECD serve its copy at "
+            f"{m.checked_at:%Y-%m-%d %H:%M} UTC."
+        )
+
+
+def _release_key(release_id: str) -> tuple[str, int] | None:
+    """``(date, republish number)`` of a ``vYYYYMMDD[-N]`` id, or None."""
+    match = _RELEASE_ID_RE.fullmatch(release_id)
+    if match is None:
+        return None
+    return match["date"], int(match["n"] or 0)
 
 
 def file_sha256(path: Path) -> str:

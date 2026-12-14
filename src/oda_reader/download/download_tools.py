@@ -54,6 +54,7 @@ from oda_reader.download.mirror import (
     mirror_url_validator,
     object_url,
     verify_mirror_copy,
+    warn_if_mirror_lags,
 )
 from oda_reader.download.query_builder import QueryBuilder
 from oda_reader.download.version_discovery import (
@@ -1401,10 +1402,13 @@ class BulkProbe:
         refused: True when the host refused the client with a Cloudflare
             challenge, a 403 or a 429 (`_refused`). Only then may the
             bulk-file mirror stand in for the host's token.
+        last_modified: The raw ``Last-Modified`` header of the probe's
+            response, or None when it carried none or the probe failed.
     """
 
     validator: tuple[str, TokenKind] | None
     refused: bool = False
+    last_modified: str | None = None
 
     @property
     def token(self) -> str | None:
@@ -1677,7 +1681,8 @@ def _ensure_cached_bulk_file(
       becomes the version the cache is checked against, if
       `mirror_token_stands` for the cached record. An older cached copy is
       then downloaded again. A *release* passed in is replaced by the
-      manifest's label release, so it names the mirror's copy.
+      manifest's label release, so it names the mirror's copy, and a
+      warning is logged when that release is older (`warn_if_mirror_lags`).
     - When OECD refuses the download, `_fetch_bulk_file` decides whether the
       mirror's copy may replace the cached one.
 
@@ -1727,6 +1732,7 @@ def _ensure_cached_bulk_file(
         # The manifest's label names the mirror's copy. A caller that
         # records no label for this dataset gets none from the mirror.
         if release is not None:
+            warn_if_mirror_lags(m, release, url=url)
             release = m.label_release
 
     entry = CacheEntry(
@@ -1795,8 +1801,10 @@ def _fetch_bulk_file(
     Returns:
         A `Delivery` for the bytes written, ``None`` for an OECD download
         that carried no validator, or `Kept` for the cached copy kept. Bytes
-        from OECD carry their response's Last-Modified header; bytes from the
-        mirror carry its token and SHA-256 and source ``"mirror"``.
+        from OECD carry their response's Last-Modified header. Bytes from the
+        mirror carry its token, its SHA-256, source ``"mirror"`` and the
+        Last-Modified header OECD served them with, as the manifest records
+        it.
 
     Raises:
         BulkDownloadHTTPError: Any error OECD answered with. A refusal the
@@ -1814,6 +1822,7 @@ def _fetch_bulk_file(
         fetched = Delivery(
             m.token,
             m.token_kind,
+            m.last_modified,
             source="mirror",
             content_hash=f"sha256:{m.sha256}",
         )
@@ -2335,8 +2344,9 @@ def _probe_bulk_file(url: str) -> BulkProbe:
     Returns:
         A `BulkProbe` whose validator is `(token, "etag")` for an `ETag`
         header, else `(token, "last_modified")` for a `Last-Modified` header,
-        else `None`, and whose `refused` flag is set only when the host
-        refused the client (`_refused`).
+        else `None`, whose `refused` flag is set only when the host refused
+        the client (`_refused`), and whose `last_modified` is the response's
+        raw Last-Modified header when it carried a validator.
     """
     headers = {**DEFAULT_HEADERS, "Range": "bytes=0-0"}
     try:
@@ -2364,7 +2374,9 @@ def _probe_bulk_file(url: str) -> BulkProbe:
                     "server ignored the Range header."
                 )
             if validator := _response_validator(response.headers):
-                return BulkProbe(validator)
+                return BulkProbe(
+                    validator, last_modified=response.headers.get("Last-Modified")
+                )
             _warn_revalidation_failure(
                 url,
                 f"HTTP {response.status_code} carried neither ETag nor Last-Modified",

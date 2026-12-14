@@ -355,6 +355,23 @@ class TestChallengedProbe:
         assert (record["version"], record["source"]) == (_MIRROR_TOKEN, "mirror")
         assert record["release"] == "v20261006"
 
+    def test_lagging_mirror_warns_on_every_read_not_only_the_download(
+        self, net, caplog
+    ):
+        net.publish()  # label release v20261006
+        _ensure(None, refused=True, release="v20261007")
+        net.requested.clear()
+
+        with caplog.at_level(logging.WARNING, logger="oda_reader.download.mirror"):
+            _path, record = _ensure(None, refused=True, release="v20261007")
+
+        assert net.object_requests() == []
+        assert record["release"] == "v20261006"
+        lag_warnings = [
+            r for r in caplog.records if r.name == "oda_reader.download.mirror"
+        ]
+        assert len(lag_warnings) == 1
+
     def test_cache_newer_than_the_mirror_check_is_kept(self, net):
         _cache_from_oecd(net, '"oecd-3"', days_ago=0)
         net.publish(checked_at=datetime.now(UTC) - timedelta(days=1))

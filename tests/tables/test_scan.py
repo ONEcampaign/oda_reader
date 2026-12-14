@@ -1,7 +1,9 @@
 """Tests for `scan`, `lease`, `release`, `label_release` and `cache_info` on recorded bulk zip fixtures."""
 
+import dataclasses
 import hashlib
 import json
+import logging
 import shutil
 import socket
 from datetime import UTC, date, datetime, timedelta
@@ -254,7 +256,8 @@ class FakeHost:
                 verify(
                     path.stat().st_size, hashlib.sha256(path.read_bytes()).hexdigest()
                 )
-            return Delivery('"r2-etag"', "etag")
+            # R2's own validator and upload time, which must not be recorded.
+            return Delivery('"r2-etag"', "etag", "Mon, 02 Nov 2026 05:31:00 GMT")
         dataset = self._dataset(url)
         if dataset in self.challenged:
             raise BulkDownloadChallengeError(
@@ -291,6 +294,7 @@ def mirror_copy(mocker, monkeypatch, host):
         size=payload.stat().st_size,
         sha256=sha,
         checked_at=datetime.now(UTC) - timedelta(days=1),
+        last_modified="Thu, 08 Oct 2026 09:15:00 GMT",
     )
     manifest = MirrorManifest(
         generated_at=entry.checked_at,
@@ -778,8 +782,11 @@ class TestScan:
         table = scan("dac1")
 
         assert table.release == mirror_copy.token
+        # OECD's publish date, as the manifest records it.
+        assert table.published == date(2026, 10, 8)
         [info] = cache_info()
         assert (info.release, info.source) == (mirror_copy.token, "mirror")
+        assert info.published == date(2026, 10, 8)
 
     @pytest.mark.parametrize("source", ["registered", "download"])
     def test_refused_refresh_of_the_mirror_bytes_keeps_the_copy(
@@ -950,6 +957,27 @@ class TestRelease:
 
         assert token == mirror_copy.token
         assert scan("dac1").release == token
+
+    @pytest.mark.parametrize(
+        ("mirrored", "warns"), [("v20261006", True), ("v20261106", False)]
+    )
+    def test_challenged_release_warns_when_the_mirror_lags_the_annotation(
+        self, host, mirror_copy, caplog, mirrored, warns
+    ):
+        host.label_releases["dac1"] = "v20261106"
+        download_tools.fetch_manifest.return_value.files[_URLS["dac1"]] = (
+            dataclasses.replace(mirror_copy, label_release=mirrored)
+        )
+        host.challenged.add("dac1")
+
+        with caplog.at_level(logging.WARNING, logger="oda_reader.download.mirror"):
+            token = release("dac1")
+
+        assert token == mirror_copy.token
+        lag_warnings = [
+            r for r in caplog.records if r.name == "oda_reader.download.mirror"
+        ]
+        assert len(lag_warnings) == warns
 
     def test_unchallenged_probe_failure_leaves_the_mirror_alone(
         self, host, mirror_copy

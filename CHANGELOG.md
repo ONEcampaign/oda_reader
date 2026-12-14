@@ -28,9 +28,20 @@
   download, or `None` for DAC1, DAC2A and DAC2B, whose labels carry none.
   `ScannedTable.label_release` and `BulkFileInfo.label_release` carry Multisystem's id as well
   as CRS's.
-- `Delivery` gains `source`, `"download"` or `"mirror"`, and `content_hash`, the
-  `sha256:<hex>` digest of the bytes when the fetcher knows it. Both default, so existing
-  `Delivery` values and 2-tuple fetchers still work.
+- **A file from the mirror reports OECD's publish date.** The mirror's manifest records the
+  `Last-Modified` header OECD served each file with, and `ScannedTable.published` and
+  `BulkFileInfo.published` give its date for a mirror copy, as they do for a download from OECD.
+  It is `None` for a copy taken from the mirror before the manifest recorded the header.
+- **Warns when the mirror's copy is of an older release than OECD's annotation names.** When
+  OECD refuses the version request and the mirror's token stands in, `scan()`, `lease()` and
+  `release()` compare the mirror's `label_release` with the id in OECD's annotation label. They
+  log a warning when the mirror's id is older, or when either id is not of the form `vYYYYMMDD`
+  or `vYYYYMMDD-N`, and the warning gives the time the mirror last saw OECD serve its copy.
+  DAC1, DAC2A and DAC2B labels carry no id, so they get no warning.
+- `Delivery` is a frozen dataclass and gains `source`, `"download"` or `"mirror"`, and
+  `content_hash`, the `sha256:<hex>` digest of the bytes when the fetcher knows it. Both are
+  keyword-only and default, so `Delivery(token, kind, last_modified)` and 2-tuple fetchers still
+  work. Code that unpacked or indexed a `Delivery` reads its fields by name.
 
 ## 1.16.0 (2026-10-29)
 

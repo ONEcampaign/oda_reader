@@ -2380,6 +2380,11 @@ class TestVersionThreadedInvalidation:
             recorded
         )
 
+    def test_delivery_takes_source_and_content_hash_by_keyword_only(self):
+        """A positional ``"mirror"`` would otherwise land in ``last_modified``."""
+        with pytest.raises(TypeError):
+            Delivery("v1", "etag", None, "mirror")  # ty: ignore[too-many-positional-arguments]
+
     def test_no_version_falls_back_to_ttl_only(self, tmp_path, mocker):
         """version=None (e.g. DAC2A when its ranged-GET revalidation also
         fails) must not error -- it degrades to the pre-existing TTL-only

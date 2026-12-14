@@ -424,7 +424,7 @@ Multisystem's CamelCase headers follow the CRS names: `Year` becomes `year`, `Do
 
 CRS and Multisystem also carry the readable id OECD appends to their dataflow annotation label, such as `"v20260803"`. It is `ScannedTable.label_release`, kept apart from the token because OECD can rewrite the file without changing the label. It is `None` for DAC1, DAC2A and DAC2B, whose labels carry none, and for a file whose host token could not be read. `oda_reader.label_release(dataset)` returns the id OECD publishes now with one request for the dataflow annotations, and downloads nothing. `refresh=True` bypasses the cached annotations.
 
-`ScannedTable.published` is the UTC date of the `Last-Modified` header on the response that delivered the cached bytes, for every dataset. It can differ from the date in `label_release`. It is `None` for a file registered with `register_bulk_file`, a file cached by an earlier version, and a response without the header.
+`ScannedTable.published` is the UTC date of the `Last-Modified` header on the response that delivered the cached bytes, for every dataset. It can differ from the date in `label_release`. It is `None` for a file registered with `register_bulk_file`, a file cached by an earlier version, and a response without the header. For a copy from the [bulk-file mirror](#bulk-file-mirror) it is the date of the header OECD served the file with.
 
 Online, `release()` reads the token of the file OECD publishes now and downloads nothing. With `offline=True` it returns the cached copy's token.
 
@@ -549,7 +549,10 @@ payload checks as one from OECD. ODA Reader checks each download against the siz
 in the mirror's manifest, and caches it under OECD's URL and OECD's release token. `scan()`,
 `release()` and the bulk readers then behave as if OECD had served the file, and
 `cache_info()` reports `source="mirror"` for it. Each use logs a warning that names
-the mirror and the time the mirror last saw the file on OECD.
+the mirror and the time the mirror last saw the file on OECD. `published` on `ScannedTable` and
+`BulkFileInfo` gives the date of the `Last-Modified` header OECD served the file with, as the
+mirror's manifest records it, so a mirror copy reports OECD's publish date. It is `None` for a copy
+taken from the mirror before the manifest recorded that header.
 
 The mirror's refresher runs once a day, so a copy usually lags OECD by under a day, and a file
 OECD published since the last run is not there yet. A dataset the refresher cannot refresh keeps
@@ -561,6 +564,10 @@ used. The same happens when the mirror is unreachable, lacks the file, or serves
 check. Nothing is cached in those cases. When OECD refuses a version request, ODA Reader reads the
 mirror's manifest, which downloads nothing, and the mirror's token stands in for OECD's. `release()`
 returns that token when the cache holds no newer copy, so it can name a release older than OECD's.
+When the annotation label carries a release id, as CRS and Multisystem labels do, `scan()`,
+`lease()` and `release()` compare it with the id the mirror recorded for its copy. They log a
+warning when the mirror's id is older, or when either id is not of the form `vYYYYMMDD` or
+`vYYYYMMDD-N`.
 
 Set `ODA_READER_BULK_MIRROR` to change the mirror:
 

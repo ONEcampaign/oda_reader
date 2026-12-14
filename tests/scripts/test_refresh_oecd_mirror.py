@@ -10,6 +10,7 @@ module, and the S3 client is an in-memory bucket.
 import dataclasses
 import hashlib
 import io
+import logging
 import os
 import zipfile
 from collections.abc import Callable
@@ -21,6 +22,7 @@ import pytest
 from oda_reader._cache.manager import Delivery
 from oda_reader.download.download_tools import (
     BULK_DATASETS,
+    BulkProbe,
     _encode_url_path,
     _finalize_resolved_url,
 )
@@ -187,6 +189,7 @@ class FakeFile:
     served: str | None = None  # token on the download; defaults to `probe`
     validator: bool = True  # whether the download carries ETag or Last-Modified
     challenge: bool = False
+    last_modified: str | None = None  # the Last-Modified header OECD sends
 
 
 @dataclasses.dataclass
@@ -230,12 +233,18 @@ def oecd(monkeypatch):
                 status_code=403, url=url, body="", cf_ray="abc"
             )
         path.write_bytes(f.body)
-        return Delivery(f.served or f.probe, "etag") if f.validator else None
+        if not f.validator:
+            return None
+        return Delivery(f.served or f.probe, "etag", f.last_modified)
+
+    def probe(url):
+        f = by_url[url]
+        if f.probe is None:
+            return BulkProbe(None)
+        return BulkProbe((f.probe, "etag"), last_modified=f.last_modified)
 
     monkeypatch.setattr(refresher, "_resolve_bulk_file", resolve)
-    monkeypatch.setattr(
-        refresher, "_fetch_revalidation_token", lambda url: by_url[url].probe
-    )
+    monkeypatch.setattr(refresher, "_probe_bulk_file", probe)
     monkeypatch.setattr(refresher, "_stream_to_file", stream)
     ticks = iter(_T0 + timedelta(hours=i) for i in range(1, 1000))
     monkeypatch.setattr(refresher, "_now", lambda: next(ticks))
@@ -271,6 +280,7 @@ def _run(s3, *datasets, dry_run=False):
 
 
 def test_new_file_is_uploaded_then_listed_under_its_oecd_url(oecd):
+    oecd.files["crs"].last_modified = "Thu, 08 Oct 2026 09:15:00 GMT"
     s3 = FakeS3()
 
     assert _run(s3, "crs") == []
@@ -291,6 +301,7 @@ def test_new_file_is_uploaded_then_listed_under_its_oecd_url(oecd):
         # The first clock reading takes the lease, the second starts the
         # download.
         checked_at=_T0 + timedelta(hours=2),
+        last_modified="Thu, 08 Oct 2026 09:15:00 GMT",
     )
     assert manifest.attribution == refresher.ATTRIBUTION
     assert s3.objects[entry.object] == _zip(b"crs")
@@ -303,10 +314,29 @@ def test_new_file_is_uploaded_then_listed_under_its_oecd_url(oecd):
     assert s3.lease().released
 
 
-def test_unchanged_token_stamps_checked_at_and_label_release(oecd):
+_OCT = "Thu, 08 Oct 2026 09:15:00 GMT"
+_SEP = "Tue, 01 Sep 2026 07:00:00 GMT"
+
+
+@pytest.mark.parametrize(
+    ("recorded", "probed", "kept", "warns"),
+    [
+        pytest.param(None, None, None, False, id="none-recorded-none-sent"),
+        pytest.param(None, _OCT, _OCT, False, id="missing-is-filled"),
+        pytest.param(_SEP, _SEP, _SEP, False, id="same-is-kept"),
+        pytest.param(_SEP, _OCT, _SEP, True, id="different-is-kept-and-logged"),
+        pytest.param(_SEP, None, _SEP, False, id="unsent-is-kept"),
+    ],
+)
+def test_unchanged_token_stamps_checked_at_label_release_and_last_modified(
+    oecd, caplog, recorded, probed, kept, warns
+):
+    oecd.files["dac1"].last_modified = probed
     s3 = FakeS3()
     url = oecd.files["dac1"].url
-    old = _entry("dac1", _zip(b"dac1"), token='"dac1-1"')
+    old = dataclasses.replace(
+        _entry("dac1", _zip(b"dac1"), token='"dac1-1"'), last_modified=recorded
+    )
     s3.write_manifest({url: old})
     s3.objects[old.object] = _zip(b"dac1")
 
@@ -314,9 +344,14 @@ def test_unchanged_token_stamps_checked_at_and_label_release(oecd):
 
     assert oecd.downloads == []
     assert s3.manifest().files[url] == dataclasses.replace(
-        old, label_release="v20261006", checked_at=_T0 + timedelta(hours=2)
+        old,
+        label_release="v20261006",
+        checked_at=_T0 + timedelta(hours=2),
+        last_modified=kept,
     )
     assert s3.ops == [_LEASE, ("put", MANIFEST_KEY), _LEASE]
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == warns
 
 
 def test_downloaded_token_differing_from_probe_drops_label_release(oecd):
@@ -549,6 +584,23 @@ def test_manifest_changed_during_the_run_aborts_publish_and_prune(oecd, start):
     assert s3.manifest().files == concurrent
     assert ("put", MANIFEST_KEY) not in s3.ops
     assert older.object in s3.objects
+    assert s3.lease().released
+
+
+def test_lease_left_by_a_run_killed_at_the_job_timeout_expires_before_the_laptop_run(
+    oecd, monkeypatch
+):
+    # Cloud Run starts at 05:30 UTC and kills a run after an hour without
+    # releasing its lease; the laptop run follows at 09:30 local, three hours
+    # later in winter.
+    s3 = FakeS3()
+    now = [_T0]
+    monkeypatch.setattr(refresher, "_now", lambda: now[0])
+    refresher._acquire_lease(s3, bucket=_BUCKET)
+    now[0] = _T0 + timedelta(hours=3)
+
+    assert _run(s3, "dac1") == []
+
     assert s3.lease().released
 
 

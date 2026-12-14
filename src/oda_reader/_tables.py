@@ -56,7 +56,7 @@ from oda_reader.download.download_tools import (
     _probe_bulk_file,
     _resolve_bulk_file,
 )
-from oda_reader.download.mirror import mirror_base_url
+from oda_reader.download.mirror import mirror_base_url, warn_if_mirror_lags
 from oda_reader.exceptions import BulkDownloadHTTPError, BulkFileNotCachedError
 from oda_reader.schemas.bulk_columns import (
     DOTSTAT_TABLE_COLUMNS,
@@ -102,8 +102,9 @@ class ScannedTable:
         downloaded: When the bulk file was downloaded or registered (UTC).
         columns: The Parquet file's column names, in file order.
         published: The file host's Last-Modified date (UTC) on the response
-            that delivered these bytes. It can differ from the date in
-            `label_release`. ``None`` for a registered file, a file cached
+            that delivered these bytes, or for a copy from the bulk-file
+            mirror the date OECD served it with, as the mirror's manifest
+            records it. It can differ from the date in `label_release`. ``None`` for a registered file, a file cached
             before oda_reader recorded the header, or a response without one.
     """
 
@@ -334,7 +335,9 @@ def release(
     Otherwise, and whenever the host sends no token for another reason, the
     cached copy's token is returned, as `scan` reports it. The mirror's
     token is that of the last file it copied, which can be older than
-    OECD's. ``ODA_READER_BULK_MIRROR=off`` skips the mirror.
+    OECD's. A warning is logged when the mirror's release id is older than
+    the one in OECD's annotation label. ``ODA_READER_BULK_MIRROR=off`` skips
+    the mirror.
 
     Args:
         dataset: ``"dac1"``, ``"dac2a"``, ``"dac2b"``, ``"crs"`` or
@@ -368,7 +371,7 @@ def release(
         return _cached_release(manager, found, dataset=dataset, url=None)
 
     base = mirror_base_url()
-    url, _label_release = _resolve_bulk_file(
+    url, label_release_id = _resolve_bulk_file(
         flow_url, label, bypass_annotation_cache=refresh
     )
     probe = _probe_bulk_file(url)
@@ -380,6 +383,7 @@ def release(
     if probe.refused and base is not None:
         m = _mirror_file(url, base=base)
         if m is not None and _mirror_token_stands_in(manager, key, m):
+            warn_if_mirror_lags(m, label_release_id, url=url)
             return m.token
     found = manager.find_record(key=key)
     return _cached_release(manager, found, dataset=dataset, url=url)

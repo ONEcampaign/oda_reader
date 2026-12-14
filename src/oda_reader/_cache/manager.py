@@ -12,10 +12,10 @@ import tempfile
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import KW_ONLY, dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Literal, NamedTuple
+from typing import Any, Literal
 
 from filelock import FileLock
 
@@ -54,14 +54,18 @@ class Kept:
     record: Mapping[str, Any]
 
 
-class Delivery(NamedTuple):
+@dataclass(frozen=True, slots=True)
+class Delivery:
     """What a `CacheEntry` fetcher delivered.
 
-    Its first two fields are the ``(token, kind)`` pair a fetcher may return instead.
+    ``version`` and ``version_kind`` are the ``(token, kind)`` pair a fetcher
+    may return instead. ``source`` and ``content_hash`` are keyword-only, so
+    a positional third argument can only be ``last_modified``.
 
     Attributes:
         version: The version token of the bytes written (an ETag, else a
-            Last-Modified date).
+            Last-Modified date), or ``None`` when the response carried
+            neither.
         version_kind: The validator ``version`` holds, ``"etag"`` or
             ``"last_modified"``.
         last_modified: The raw ``Last-Modified`` header of the response that
@@ -72,9 +76,10 @@ class Delivery(NamedTuple):
             fetcher knows it, or ``None``.
     """
 
-    version: str
-    version_kind: str
+    version: str | None
+    version_kind: str | None
     last_modified: str | None = None
+    _: KW_ONLY
     source: Literal["download", "mirror"] = "download"
     content_hash: str | None = None
 

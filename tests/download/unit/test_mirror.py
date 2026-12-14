@@ -43,6 +43,7 @@ _MANIFEST = {
             "size": len(_PAYLOAD),
             "sha256": _SHA,
             "checked_at": "2026-11-02T15:00:00Z",
+            "last_modified": "Thu, 08 Oct 2026 09:15:00 GMT",
         }
     },
 }
@@ -151,6 +152,7 @@ class TestManifestModel:
             (("files", _OECD_URL, "object"), f"other/crs/{_SHA}.zip"),
             (("files", _OECD_URL, "object"), f"oecd/../{_SHA}.zip"),
             (("files", _OECD_URL, "checked_at"), "yesterday"),
+            (("files", _OECD_URL, "last_modified"), 20261008),
         ],
     )
     def test_rejects_invalid_field(self, path, value):
@@ -162,6 +164,27 @@ class TestManifestModel:
 
         with pytest.raises(MirrorManifestError):
             parse_manifest(json.dumps(data))
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            pytest.param(..., None, id="missing"),
+            pytest.param(None, None, id="null"),
+            pytest.param("not a date", "not a date", id="unparsed"),
+        ],
+    )
+    def test_last_modified_is_optional_and_kept_as_sent(self, value, expected):
+        # Manifests written before the refresher recorded the header have
+        # none, and the refresher must read such a manifest to fill it in.
+        data = copy.deepcopy(_MANIFEST)
+        if value is ...:
+            del data["files"][_OECD_URL]["last_modified"]
+        else:
+            data["files"][_OECD_URL]["last_modified"] = value
+
+        entry = parse_manifest(json.dumps(data)).files[_OECD_URL]
+
+        assert entry.last_modified == expected
 
     def test_rejects_missing_label_release(self):
         data = copy.deepcopy(_MANIFEST)
@@ -423,3 +446,34 @@ class TestFetchManifestConcurrency:
         assert finished_while_slow_fetch_ran
         # The two threads asking for the slow base shared one fetch.
         assert calls.count(f"{_BASE}manifest.json") == 1
+
+
+@pytest.mark.unit
+class TestWarnIfMirrorLags:
+    @pytest.mark.parametrize(
+        ("mirrored", "announced", "warns"),
+        [
+            pytest.param("v20261006", "v20261106", True, id="older-date"),
+            pytest.param("v20261006", "v20261006-1", True, id="older-republish"),
+            pytest.param("v20261006-1", "v20261006-2", True, id="older-republish-n"),
+            pytest.param("v20261006", "v20261006", False, id="same"),
+            pytest.param("v20261106", "v20261006", False, id="mirror-newer"),
+            pytest.param("v20261006-1", "v20261006", False, id="mirror-republish"),
+            pytest.param(None, "v20261006", False, id="mirror-none"),
+            pytest.param("v20261006", None, False, id="annotation-none"),
+            pytest.param("v20261006", "2026-10-06", True, id="annotation-unparsed"),
+            pytest.param("latest", "v20261006", True, id="mirror-unparsed"),
+        ],
+    )
+    def test_warns_only_when_mirror_is_older_or_unreadable(
+        self, mocker, caplog, mirrored, announced, warns
+    ):
+        get = mocker.patch("oda_reader.download.mirror._get_bulk_stream_session")
+
+        with caplog.at_level(logging.WARNING, logger="oda_reader.download.mirror"):
+            mirror.warn_if_mirror_lags(
+                _entry(label_release=mirrored), announced, url=_OECD_URL
+            )
+
+        assert len(caplog.records) == warns
+        get.assert_not_called()
