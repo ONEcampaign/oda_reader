@@ -1,8 +1,9 @@
 # Bulk-file mirror
 
-The mirror serves byte-identical copies of OECD's bulk files at `https://bulk.developmentfinance.org/oecd/`. `oda_reader` reads it when OECD's file server challenges a download. This directory holds the three parts a maintainer runs:
+The mirror serves byte-identical copies of OECD's bulk files at `https://bulk.developmentfinance.org/oecd/`. `oda_reader` reads it when OECD's file server challenges a download. This directory holds the parts a maintainer runs:
 
-- `scripts/mirror/refresh_oecd_mirror.py` copies OECD's files into the R2 bucket `developmentfinance-bulk` and writes `oecd/manifest.json`. `cloudrun/` runs it daily as a Cloud Run job in `prod-fin-observatory`, and `refresher/` runs it on a maintainer's Mac as the fallback. OECD's file server has challenged Cloud Run before, so the laptop job stays installed.
+- `scripts/mirror/refresh_oecd_mirror.py` copies OECD's files into the R2 bucket `developmentfinance-bulk` and writes `oecd/manifest.json`. `cloudrun/` runs it daily as a Cloud Run job in `prod-fin-observatory`.
+- `manual-refresh.sh` refreshes the mirror from a colleague's machine when OECD's file server challenges the Cloud Run job, which it does on most files. The colleague needs a Google login, not R2 credentials.
 - `worker/` is the Cloudflare Worker that serves the bucket on the custom domain and rate limits each client IP.
 
 ## R2 credentials
@@ -14,7 +15,7 @@ security add-generic-password -s oda-mirror-r2 -a access-key-id -w
 security add-generic-password -s oda-mirror-r2 -a secret-access-key -w
 ```
 
-`refresher/run-refresh.sh` reads these two items. The account id `8b994c58b2ba94f032bbe3bc3fd97d52` is set in that script.
+A maintainer who runs the refresher directly reads these two items, as in [Run the refresher by hand](#run-the-refresher-by-hand). The account id is `8b994c58b2ba94f032bbe3bc3fd97d52`.
 
 The Cloud Run job reads the same two values from the Secret Manager secrets `oda-mirror-r2-access-key-id` and `oda-mirror-r2-secret-access-key` in `prod-fin-observatory`. R2's S3 secret access key is the SHA-256 hex digest of the API token's value, so `oda-mirror-r2-secret-access-key` holds that digest, the same string as the Keychain item `secret-access-key`. After rotating the token, update both copies. Run these commands in a separate Terminal window, outside Claude Code. A `!` command there gets no standard input, so `--data-file=-` would store an empty secret.
 
@@ -27,11 +28,11 @@ security find-generic-password -s oda-mirror-r2 -a secret-access-key -w | tr -d 
 
 ## Cloud Run job
 
-The Cloud Run job `oda-mirror-refresh` in `prod-fin-observatory` (europe-west1) runs the refresher once a day. The Cloud Scheduler job `oda-mirror-refresh-daily` starts it at 05:30 UTC through the Cloud Run Admin API, as the service account `oda-mirror-scheduler`. The job runs as `oda-mirror-refresher`, which can read only the two R2 secrets. It has 2 CPUs and 4 GiB of memory, because Cloud Run keeps temporary files in memory and the CRS file is 1.18 GB. It stops after an hour and does not retry, so a run that OECD challenges shows as one failed execution.
+The Cloud Run job `oda-mirror-refresh` in `prod-fin-observatory` (europe-west1) runs the refresher once a day. The Cloud Scheduler job `oda-mirror-refresh-daily` starts it at 05:30 UTC through the Cloud Run Admin API, as the service account `oda-mirror-scheduler`. The job runs as `oda-mirror-refresher`, which can read only the two R2 secrets and the staging bucket of [manual refreshes](#manual-refresh). It has 2 CPUs and 4 GiB of memory, because Cloud Run keeps temporary files in memory and the CRS file is 1.18 GB. It stops after an hour and does not retry, so a run that OECD challenges shows as one failed execution.
 
 ### Deploy
 
-`cloudrun/deploy.sh` creates or updates every resource: the APIs, the three service accounts and their roles, the job, the scheduler job, the log-based metric `oda_mirror_current`, and the alert policy. It builds the image with Cloud Build from `cloudrun/Dockerfile`, running as the service account `oda-mirror-builder`, pushes it to the Artifact Registry repository `cloud-run-source-deploy` tagged with the commit, and deploys the job from that image, so it needs no local Docker. Run it from a clean checkout of `origin/main`, after each release that changes `oda_reader` or the refresher:
+`cloudrun/deploy.sh` creates or updates every resource: the APIs, the three service accounts and their roles, the staging bucket and the manual refresh group's roles, the job, the scheduler job, the log-based metric `oda_mirror_current`, and the alert policy. It builds the image with Cloud Build from `cloudrun/Dockerfile`, running as the service account `oda-mirror-builder`, pushes it to the Artifact Registry repository `cloud-run-source-deploy` tagged with the commit, and deploys the job from that image, so it needs no local Docker. Run it from a clean checkout of `origin/main`, after each release that changes `oda_reader` or the refresher:
 
 ```bash
 git fetch origin && git checkout --detach origin/main
@@ -41,7 +42,7 @@ mirror/cloudrun/deploy.sh
 
 The script ends by starting one execution of the job without waiting for it. The `mirror not confirmed current` alert fires when no execution has confirmed every dataset current for 25 hours, which holds for a job that has never run, so without that first run the alert would fire an hour after the first deploy. Check that the execution succeeded with `gcloud run jobs executions list --job oda-mirror-refresh --region europe-west1 --project prod-fin-observatory --limit 1`.
 
-The script refuses a checkout with uncommitted changes or a `HEAD` other than `origin/main`. `--allow-unclean` builds from the working tree as it is. The deploying account needs to manage Cloud Run, Cloud Scheduler, IAM service accounts, Secret Manager policies, log-based metrics, and Monitoring alert policies in the project.
+The script refuses a checkout with uncommitted changes or a `HEAD` other than `origin/main`. `--allow-unclean` builds from the working tree as it is. The deploying account needs to manage Cloud Run, Cloud Scheduler, Cloud Storage buckets, IAM service accounts, Secret Manager policies, log-based metrics, and Monitoring alert policies in the project.
 
 To build and try the image locally from the repository root:
 
@@ -92,9 +93,9 @@ To respond:
    gcloud run jobs executions describe EXECUTION --region europe-west1 --project prod-fin-observatory
    ```
 
-   In Logs Explorer, filter on `resource.type="cloud_run_job"`, `resource.labels.job_name="oda-mirror-refresh"`, and `labels."run.googleapis.com/execution_name"="EXECUTION"`. A failed dataset logs `<dataset>: refresh failed; its entry is unchanged.` with a traceback. A traceback ending in `Refresh the mirror from a laptop with mirror/refresher/run-refresh.sh.` names the release OECD published and says its file server refused Cloud Run with a Cloudflare challenge, a 403 or a 429.
+   In Logs Explorer, filter on `resource.type="cloud_run_job"`, `resource.labels.job_name="oda-mirror-refresh"`, and `labels."run.googleapis.com/execution_name"="EXECUTION"`. A failed dataset logs `<dataset>: refresh failed; its entry is unchanged.` with a traceback. A traceback ending in `Refresh the mirror from another machine with mirror/manual-refresh.sh.` names the release OECD published and says its file server refused Cloud Run with a Cloudflare challenge, a 403 or a 429.
 
-1. If OECD's file server refused Cloud Run, run `mirror/refresher/run-refresh.sh` from a clone of `main` on a Mac that holds the Keychain items, and check `~/Library/Logs/oda-mirror-refresh.log` for exit code 0 and the `oda_mirror_current` line. A laptop run does not close the alert. The next Cloud Run execution finds every dataset confirmed, asks nothing of OECD's file server, and closes it about two hours later.
+1. If OECD's file server refused Cloud Run, run `mirror/manual-refresh.sh` from a clone of `main`, as [Manual refresh](#manual-refresh) describes. Its job execution prints the `oda_mirror_current` line when every dataset is current, and the alert closes about two hours later.
 
 1. For any other failure, run the job again with `gcloud run jobs execute oda-mirror-refresh --region europe-west1 --project prod-fin-observatory --wait`. Anyone with access to the project can do this. If `executions list` shows no recent execution, check the scheduler job with `gcloud scheduler jobs describe oda-mirror-refresh-daily --location europe-west1 --project prod-fin-observatory`.
 
@@ -117,13 +118,7 @@ A run first reads each dataset's current release from OECD's SDMX API: the dataf
 
 A refresh deletes nothing. Objects it replaced stay in the bucket until a prune removes them, described in the next section.
 
-One run at a time, refresh or prune, holds the lease `locks/oecd-refresh.json` in the bucket, which records the run's owner id, host, start time, and expiry 90 minutes later. That is longer than the job's one-hour timeout, and short enough that a lease left by a killed 05:30 UTC run has expired before the 09:30 laptop run, summer or winter. A second run that finds a live lease exits 1 with the holder and expiry in its message and writes nothing. A run publishes the manifest only if no other process changed it since the run read it and the lease is still the run's own, and otherwise exits 1 without publishing or deleting anything. A refresh that names an object the bucket already holds copies the object onto itself, so its write time is new and a prune keeps it. A run that crashes leaves its lease live until it expires. If you are sure no refresh is running, clear it from `mirror/worker` with `npx wrangler r2 object delete developmentfinance-bulk/locks/oecd-refresh.json --remote`.
-
-To run the same wrapper the daily job uses, which reads the Keychain and writes the log:
-
-```bash
-mirror/refresher/run-refresh.sh [--dry-run]
-```
+One run at a time, refresh or prune, holds the lease `locks/oecd-refresh.json` in the bucket, which records the run's owner id, host, start time, and expiry 90 minutes later. That is longer than the job's one-hour timeout, and short enough that a lease left by a run the timeout killed expires half an hour later. A second run that finds a live lease exits 1 with the holder and expiry in its message and writes nothing. A run publishes the manifest only if no other process changed it since the run read it and the lease is still the run's own, and otherwise exits 1 without publishing or deleting anything. A refresh that names an object the bucket already holds copies the object onto itself, so its write time is new and a prune keeps it. A run that crashes leaves its lease live until it expires. If you are sure no refresh is running, clear it from `mirror/worker` with `npx wrangler r2 object delete developmentfinance-bulk/locks/oecd-refresh.json --remote`.
 
 ## Prune old objects
 
@@ -138,29 +133,55 @@ The dry run lists the keys a prune would delete and writes nothing. A prune take
 
 From Cloud Run, run `gcloud run jobs execute oda-mirror-refresh --region europe-west1 --project prod-fin-observatory --args=--prune --wait`.
 
-## Laptop fallback job
+## Manual refresh
 
-The launchd job `org.developmentfinance.oda-mirror-refresh` runs `refresher/run-refresh.sh` at 09:30 local time, after the Cloud Run job. When the Cloud Run run succeeded, the laptop run finds every dataset confirmed for OECD's current release and only stamps `checked_at`, without asking OECD's file server. The lease keeps the two from writing at once. If the Mac is asleep then, launchd runs the job at the next wake. The script appends timestamped output to `~/Library/Logs/oda-mirror-refresh.log` and posts a macOS notification when the refresher exits non-zero. Anything the script itself fails to log, such as an error before it opens the log, goes to `~/Library/Logs/oda-mirror-refresh.launchd.log`.
+OECD's file server challenges the Cloud Run job on most files, so the job cannot download a new release. `manual-refresh.sh` does the download on a colleague's machine, which OECD serves, and leaves the publishing to the job, which alone holds the R2 credentials. Run it when the `mirror not confirmed current` alert fires and the job's log says OECD's file server refused it, or when OECD announces a release of DAC1, DAC2A, DAC2B, CRS or Multisystem.
 
-The refresher imports the `oda_reader` in its checkout, so `run-refresh.sh` refuses to run unless that checkout is on `main`. Keep a dedicated clone of `main` for the job, and pull it after each release. Set `ODA_MIRROR_ALLOW_BRANCH=1` to run the wrapper from another branch by hand.
+### Before the first run
 
-Install it from the root of that clone. The plist holds placeholders for the script path and your home directory, because launchd does not expand `~`, so the command below writes a copy with both filled in into `~/Library/LaunchAgents`:
+- Clone the repository: `git clone https://github.com/ONEcampaign/oda_reader.git`.
+- Install [uv](https://docs.astral.sh/uv/) and the [Google Cloud CLI](https://cloud.google.com/sdk/docs/install).
+- Log in with `gcloud auth login`.
+- Ask a maintainer to add your account to the Google group named in `MANUAL_REFRESH_GROUP` in `cloudrun/deploy.sh`. The group may create and read objects in the staging bucket `gs://prod-fin-observatory-oda-mirror-staging` and run the job `oda-mirror-refresh`, nothing else.
 
-```bash
-sed -e "s|/ABSOLUTE/PATH/TO/oda-importer|$PWD|" -e "s|/ABSOLUTE/HOME|$HOME|" \
-  mirror/refresher/org.developmentfinance.oda-mirror-refresh.plist \
-  > ~/Library/LaunchAgents/org.developmentfinance.oda-mirror-refresh.plist
-launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/org.developmentfinance.oda-mirror-refresh.plist
-```
+No Cloudflare or R2 credentials are needed.
 
-Start a run at once with `launchctl kickstart "gui/$(id -u)/org.developmentfinance.oda-mirror-refresh"`. The first run may ask permission to read the Keychain items. Choose Always Allow. The plist holds the checkout's path, so reinstall after moving the checkout.
+### Run it
 
-Uninstall it:
+From the root of the clone:
 
 ```bash
-launchctl bootout "gui/$(id -u)/org.developmentfinance.oda-mirror-refresh"
-rm ~/Library/LaunchAgents/org.developmentfinance.oda-mirror-refresh.plist
+git switch main && git pull
+mirror/manual-refresh.sh
 ```
+
+The script checks that `gcloud` and `uv` are installed, that gcloud has an active account, and that the checkout is on `main`, then works in two steps.
+
+1. On your machine, the refresher reads the mirror's manifest from `https://bulk.developmentfinance.org/oecd/manifest.json` and each dataset's current release from OECD's SDMX API. A dataset the manifest confirms for that release is skipped without a request to OECD's file server. For each other dataset it asks OECD's file server for the file's version token. A new token means a download, checked as a refresh checks it and uploaded to the staging bucket as `oecd/<dataset>/<sha256><extension>`. The token the mirror already holds means the file has not changed, and the refresher stages a confirmation of a few hundred bytes, `oecd/<dataset>/confirm-<sha256>.json`, in place of the file. Each staged object carries OECD's URL, token and `Last-Modified`, and the release the refresher read.
+1. The script runs the job with `--ingest-staged` and waits, usually a few minutes. The job checks each staged object, publishes it, and deletes it from the staging bucket.
+
+When the manifest already confirms every dataset, the script prints `Nothing to do` after step 1 and starts no job. `--dataset NAME` limits step 1 to one dataset and can repeat. The script is safe to run again: an object already staged under the same name is left in place.
+
+Success looks like this: the job execution completes, and the script ends with one line per dataset from the live manifest, each with a recent `checked_at` and `confirmed for release`. The job prints the `oda_mirror_current` line when every dataset is current, so the alert closes about two hours later.
+
+A dataset whose release OECD published in the last three days, and whose file OECD has not changed, ends as `waiting for OECD's file for release ...; a run after <time> confirms the unchanged file`. OECD may still regenerate the file. Run the script again after that time. A manifest entry without a release record, as every entry had before the first manual refresh, counts its release as first read at OECD's `validFrom`, so the unchanged file of a release older than three days is confirmed at once, without a download.
+
+### Troubleshooting
+
+- `OECD's file server refused the version request ... from this machine too`: Cloudflare challenges your network as well. Run the script later, or from another network, for example without a VPN. The datasets it did stage are still published.
+- `gcloud storage cp exited ...` after a 403 or `PERMISSION_DENIED`: the account gcloud uses is not in the manual refresh group. Check the account with `gcloud auth list`, switch with `gcloud config set account ACCOUNT`, or ask a maintainer to add it.
+- The job fails with `PERMISSION_DENIED`: the same cause.
+- The job fails for another reason: the script prints the commands that read its log, which need a maintainer's access to the project. A line `rejected gs://...: <reason>` names a staged object the job refused and why, such as a SHA-256 that does not match its name or a release OECD has since replaced. The job deletes rejected objects, so running the script again stages afresh. `Another refresh holds locks/oecd-refresh.json` means the daily run or another manual refresh holds the lease; run the script again after the expiry the message gives.
+
+Objects the job never ingests are deleted by the bucket's lifecycle rule seven days after they were staged.
+
+### What the job checks
+
+The job cannot compare a staged file with OECD's, because OECD's file server challenges it. It publishes a staged file only if the file's SHA-256 matches its name and its metadata, its size matches its metadata, it is a whole zip or parquet file, its OECD URL is the one OECD's SDMX API gives now, and it was staged for the release the job reads from the SDMX API. A confirmation must name the token the manifest already holds, and the job applies the same three-day wait as a refresh. Of several objects staged for one dataset, the newest that passes every check is published and the older ones are deleted. Beyond these checks, trust in a staged file rests on who may write the staging bucket: the members of the manual refresh group.
+
+A file OECD republishes without changing the dataset's content constraint goes unseen. Neither the daily job nor a manual refresh asks OECD's file server about a dataset the manifest confirms for the current release.
+
+A maintainer with the R2 credentials can still refresh without the job, as in [Run the refresher by hand](#run-the-refresher-by-hand).
 
 ## Worker
 

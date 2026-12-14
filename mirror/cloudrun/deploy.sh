@@ -4,11 +4,17 @@
 # Creates or updates, in order:
 #   - the APIs the job needs;
 #   - service account oda-mirror-refresher, with secretAccessor on the two R2 secrets;
+#   - staging bucket gs://prod-fin-observatory-oda-mirror-staging for manual refreshes
+#     (mirror/manual-refresh.sh), with uniform access, no public access, objects deleted
+#     after 7 days (staging-lifecycle.json), and objectUser for oda-mirror-refresher;
 #   - service account oda-mirror-builder, which Cloud Build runs as, with log writing, push
 #     to Artifact Registry repository cloud-run-source-deploy, and read on the source bucket;
 #   - the refresher image, built by Cloud Build from mirror/cloudrun/Dockerfile and tagged
 #     with the commit;
 #   - Cloud Run job oda-mirror-refresh, running that image;
+#   - for the Google group in MANUAL_REFRESH_GROUP: create and read objects on the staging
+#     bucket, and run the job with --args and wait for it; skipped with a warning while
+#     MANUAL_REFRESH_GROUP is empty;
 #   - service account oda-mirror-scheduler, with run.invoker on the job;
 #   - Cloud Scheduler job oda-mirror-refresh-daily, which runs the job at 05:30 UTC;
 #   - log-based counter metric oda_mirror_current, counting the JSON line the refresher
@@ -46,11 +52,18 @@ R2_ACCOUNT_ID="8b994c58b2ba94f032bbe3bc3fd97d52"
 # Must match CURRENT_EVENT in scripts/mirror/refresh_oecd_mirror.py and the
 # metric name in policy-not-succeeding.json.
 CURRENT_METRIC="oda_mirror_current"
+# Must match DEFAULT_STAGING_BUCKET in scripts/mirror/refresh_oecd_mirror.py, which
+# mirror/manual-refresh.sh stages in. The job reads it from ODA_MIRROR_STAGING_BUCKET.
+STAGING_BUCKET_NAME="$PROJECT-oda-mirror-staging"
+# The Google group whose members may run mirror/manual-refresh.sh, as group@domain.
+# While empty, the script grants the group nothing and prints a warning.
+MANUAL_REFRESH_GROUP=""
 
 RUNNER_SA="$RUNNER_SA_NAME@$PROJECT.iam.gserviceaccount.com"
 SCHEDULER_SA="$SCHEDULER_SA_NAME@$PROJECT.iam.gserviceaccount.com"
 BUILDER_SA="$BUILDER_SA_NAME@$PROJECT.iam.gserviceaccount.com"
 BUILD_BUCKET="gs://${PROJECT}_cloudbuild"
+STAGING_BUCKET="gs://$STAGING_BUCKET_NAME"
 RUN_URI="https://run.googleapis.com/v2/projects/$PROJECT/locations/$REGION/jobs/$JOB:run"
 
 # The files the image needs, relative to the repository root.
@@ -63,7 +76,7 @@ for arg in "$@"; do
     --dry-run) dry_run=1 ;;
     --allow-unclean) allow_unclean=1 ;;
     -h | --help)
-      sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,37p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -151,7 +164,8 @@ G=(gcloud --project "$PROJECT" --quiet)
 
 run "${G[@]}" services enable \
   run.googleapis.com cloudbuild.googleapis.com artifactregistry.googleapis.com \
-  cloudscheduler.googleapis.com secretmanager.googleapis.com monitoring.googleapis.com
+  cloudscheduler.googleapis.com secretmanager.googleapis.com monitoring.googleapis.com \
+  storage.googleapis.com
 
 # --- Service accounts and secrets -----------------------------------------
 
@@ -184,6 +198,23 @@ for secret in "$SECRET_ACCESS_KEY_ID" "$SECRET_SECRET_ACCESS_KEY"; do
     --member "serviceAccount:$RUNNER_SA" --role roles/secretmanager.secretAccessor \
     --condition None
 done
+
+# --- Staging bucket -------------------------------------------------------
+
+# mirror/manual-refresh.sh stages OECD's files here, and the job's --ingest-staged
+# mode publishes them to R2 and deletes them. The lifecycle rule removes anything
+# left behind after 7 days.
+if ! probe "${G[@]}" storage buckets describe "$STAGING_BUCKET"; then
+  run "${G[@]}" storage buckets create "$STAGING_BUCKET" --location "$REGION" \
+    --uniform-bucket-level-access --public-access-prevention
+fi
+run "${G[@]}" storage buckets update "$STAGING_BUCKET" \
+  --lifecycle-file "$here/staging-lifecycle.json"
+# The ingest lists, reads and deletes staged objects. objectUser is the narrowest
+# predefined role with storage.objects.delete besides objectAdmin, which adds IAM
+# control over objects.
+run "${G[@]}" storage buckets add-iam-policy-binding "$STAGING_BUCKET" \
+  --member "serviceAccount:$RUNNER_SA" --role roles/storage.objectUser --format none
 
 # --- Image ----------------------------------------------------------------
 
@@ -229,8 +260,34 @@ run "${G[@]}" run jobs deploy "$JOB" \
   --tasks 1 \
   --max-retries 0 \
   --task-timeout 3600s \
-  --set-env-vars "R2_ACCOUNT_ID=$R2_ACCOUNT_ID" \
+  --set-env-vars "R2_ACCOUNT_ID=$R2_ACCOUNT_ID,ODA_MIRROR_STAGING_BUCKET=$STAGING_BUCKET_NAME" \
   --set-secrets "R2_ACCESS_KEY_ID=$SECRET_ACCESS_KEY_ID:latest,R2_SECRET_ACCESS_KEY=$SECRET_SECRET_ACCESS_KEY:latest"
+
+# --- Manual refresh group -------------------------------------------------
+
+# Bound on the bucket and the job, never the project.
+# Bucket: objectCreator (storage.objects.create) stages files, and objectViewer
+# (storage.objects.get, storage.objects.list) lets `gcloud storage cp --no-clobber` look
+# up an object before it uploads, so a second run skips what the first staged.
+# objectCreator alone cannot overwrite or delete.
+# Job: jobsExecutorWithOverrides (run.jobs.run, run.jobs.runWithOverrides,
+# run.executions.cancel) allows `jobs execute --args=--ingest-staged`. jobsExecutor
+# lacks runWithOverrides and invoker lacks both. viewer adds run.jobs.get,
+# run.executions.get and run.operations.get, which `--wait` polls; it is the narrowest
+# predefined Cloud Run role with run.executions.get.
+if [ -z "$MANUAL_REFRESH_GROUP" ]; then
+  echo "WARNING: MANUAL_REFRESH_GROUP is empty, so no one can run mirror/manual-refresh.sh" \
+    "except accounts that already hold these roles. Set it in $0 and rerun." >&2
+else
+  for role in roles/storage.objectCreator roles/storage.objectViewer; do
+    run "${G[@]}" storage buckets add-iam-policy-binding "$STAGING_BUCKET" \
+      --member "group:$MANUAL_REFRESH_GROUP" --role "$role" --format none
+  done
+  for role in roles/run.jobsExecutorWithOverrides roles/run.viewer; do
+    run "${G[@]}" run jobs add-iam-policy-binding "$JOB" \
+      --region "$REGION" --member "group:$MANUAL_REFRESH_GROUP" --role "$role" --format none
+  done
+fi
 
 # --- Scheduler ------------------------------------------------------------
 

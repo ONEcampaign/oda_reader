@@ -58,6 +58,31 @@ with every dataset current prints one JSON line to standard output whose
 The current manifest is read through the S3 API, so a run works while the
 Worker serving the public URL is down.
 
+A manual refresh splits a refresh between two machines, because OECD's file
+server challenges Cloud Run on most files. ``mirror/manual-refresh.sh`` runs
+``--stage`` on a colleague's machine, which needs no R2 credentials. Stage
+reads the live manifest from the Worker and, for each dataset the manifest
+does not confirm for OECD's current release, probes OECD's file server from
+that machine. A new token means a download, checked as a refresh checks it,
+staged with ``gcloud storage cp`` in the staging bucket as
+``oecd/<dataset>/<sha256><ext>``. An unchanged token is staged as a
+confirmation, ``oecd/<dataset>/confirm-<sha256>.json``, a small JSON body
+named by its own hash. Both carry custom metadata: OECD's URL, the token and
+its kind, Last-Modified, and the release the stage read.
+
+``--ingest-staged`` then runs in the Cloud Run job, which alone holds the R2
+credentials. Under the lease it lists each dataset's staged objects, newest
+first, and applies the first one that passes every check: its name and
+metadata, OECD's URL and current release as the job reads them, and for a
+file its size, SHA-256 and zip or parquet format. A file is stored and
+recorded as a download would be. A confirmation is applied as an unchanged
+token, with the same `RELEASE_GRACE`, and only when the manifest entry holds
+the confirmed token. After the manifest is published, the ingest deletes the
+staged objects it applied, the older ones they superseded, and the ones it
+rejected. A dataset with nothing staged is current when the manifest confirms
+it, as in a refresh. The job cannot check staged bytes against OECD, so the
+trust in them rests on who may write the staging bucket and on these checks.
+
 Usage:
     uv run --group mirror python -m scripts.mirror.refresh_oecd_mirror
     uv run --group mirror python -m scripts.mirror.refresh_oecd_mirror --dry-run
@@ -65,6 +90,10 @@ Usage:
         --dataset dac1 --dataset dac2a
     uv run --group mirror python -m scripts.mirror.refresh_oecd_mirror \\
         --prune [--dry-run]
+    uv run --group mirror python -m scripts.mirror.refresh_oecd_mirror --stage
+    uv run --group mirror python -m scripts.mirror.refresh_oecd_mirror \\
+        --ingest-staged
+    uv run --group mirror python -m scripts.mirror.refresh_oecd_mirror --status
 
 Environment:
     R2_ACCOUNT_ID: Cloudflare account id; the S3 endpoint is
@@ -72,15 +101,21 @@ Environment:
     R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY: An R2 API token with Object Read
         & Write on the bucket.
     R2_BUCKET: The bucket name, ``developmentfinance-bulk`` when unset.
+    ODA_MIRROR_STAGING_BUCKET: The staging bucket of a manual refresh,
+        ``prod-fin-observatory-oda-mirror-staging`` when unset.
+
+``--stage`` and ``--status`` read no ``R2_*`` variable.
 """
 
 import argparse
 import dataclasses
+import hashlib
 import json
 import logging
 import os
 import re
 import socket
+import subprocess
 import sys
 import tempfile
 import typing
@@ -88,6 +123,8 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
+
+import requests
 
 from oda_reader._http_primitives import get_response_text
 from oda_reader.download.download_tools import (
@@ -99,6 +136,7 @@ from oda_reader.download.download_tools import (
     _stream_to_file,
 )
 from oda_reader.download.mirror import (
+    DEFAULT_MIRROR_BASE_URL,
     MANIFEST_KEY,
     MIRROR_ENV_VAR,
     OBJECT_PREFIX,
@@ -106,12 +144,18 @@ from oda_reader.download.mirror import (
     MirrorManifest,
     MirrorManifestError,
     TokenKind,
+    _get_manifest_bytes,
     dump_manifest,
     file_sha256,
+    manifest_url,
     parse_manifest,
 )
 from oda_reader.download.version_discovery import AGENCY_ID, sdmx_rest_host
-from oda_reader.exceptions import BulkDownloadHTTPError, validate_payload_or_raise
+from oda_reader.exceptions import (
+    BulkDownloadHTTPError,
+    BulkPayloadCorruptError,
+    validate_payload_or_raise,
+)
 
 logger = logging.getLogger("refresh_oecd_mirror")
 
@@ -123,8 +167,8 @@ ATTRIBUTION = (
 DEFAULT_BUCKET = "developmentfinance-bulk"
 LOCK_KEY = "locks/oecd-refresh.json"
 # Longer than the Cloud Run job's one-hour task timeout, so a live run keeps its
-# lease, and short enough that a lease left by a killed 05:30 UTC run has
-# expired by the laptop run at 09:30 local, 07:30 UTC in summer.
+# lease, and short enough that a manual refresh started two hours after a run
+# the timeout killed finds the lease expired.
 LOCK_TTL = timedelta(minutes=90)
 # An object written this recently may belong to a run still in progress, or
 # be named by a manifest a reader fetched before the current one.
@@ -159,6 +203,24 @@ _DOWNLOAD_HEADERS = {"Accept-Encoding": "gzip"}
 _CONDITION_FAILED_CODES = {"PreconditionFailed", "ConditionalRequestConflict"}
 _CONDITION_FAILED_STATUSES = {409, 412}
 
+# The GCS bucket a manual refresh stages files in, and the variable that
+# overrides it. mirror/cloudrun/deploy.sh creates the bucket and sets the
+# variable on the job.
+DEFAULT_STAGING_BUCKET = "prod-fin-observatory-oda-mirror-staging"
+STAGING_BUCKET_ENV_VAR = "ODA_MIRROR_STAGING_BUCKET"
+# The exit codes of --stage besides 0 (every dataset that needed it staged) and
+# 1 (nothing staged, something failed). mirror/manual-refresh.sh branches on
+# them.
+EXIT_NOTHING_TO_STAGE = 3
+EXIT_PARTLY_STAGED = 4
+_STAGED_FILE_RE = re.compile(r"(?P<sha256>[0-9a-f]{64})(?P<extension>\.[a-z0-9]+)")
+_STAGED_CONFIRMATION_RE = re.compile(r"confirm-(?P<sha256>[0-9a-f]{64})\.json")
+# A confirmation body is a few hundred bytes of JSON.
+_CONFIRMATION_MAX_BYTES = 64 * 1024
+# Candidate delimiters for gcloud's `^DELIM^` list syntax, since Last-Modified
+# values hold commas (`gcloud topic escaping`).
+_METADATA_DELIMITERS = ("|", "~", "#", "!")
+
 # A boto3 S3 client. boto3 ships no type information, so the alias only
 # documents intent.
 type S3Client = typing.Any
@@ -166,6 +228,10 @@ type S3Client = typing.Any
 
 class RefreshError(Exception):
     """OECD's response or the stored object cannot back a manifest entry."""
+
+
+class StagedObjectRejectedError(Exception):
+    """A staged object fails a check, so an ingest deletes it unused."""
 
 
 class RefreshConflictError(Exception):
@@ -328,6 +394,171 @@ class _ReleaseRecord:
             ) from e
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class _StagedFile:
+    """What a stage read from OECD for one staged object.
+
+    Attributes:
+        url: OECD's URL of the file.
+        token: OECD's version token of the staged file, or, for a
+            confirmation, of the file the manifest entry holds.
+        token_kind: Whether *token* is an ETag or a Last-Modified value.
+        last_modified: OECD's Last-Modified header, or None when it sent none.
+        release: OECD's release of the dataset when the stage ran.
+        probe_token: The token OECD's version request returned. A file's
+            ``label_release`` holds only when it equals *token*. None for a
+            confirmation.
+        sha256: The file's SHA-256, or None for a confirmation.
+        size: The file's size in bytes, or None for a confirmation.
+    """
+
+    url: str
+    token: str
+    token_kind: TokenKind
+    last_modified: str | None
+    release: _Release
+    probe_token: str | None = None
+    sha256: str | None = None
+    size: int | None = None
+
+    def dump(self) -> dict[str, str]:
+        """The object's custom metadata, without the fields that are None."""
+        fields = {
+            "oecd-url": self.url,
+            "token": self.token,
+            "token-kind": self.token_kind,
+            "last-modified": self.last_modified,
+            "release-version": self.release.version,
+            "release-valid-from": self.release.valid_from,
+            "release-obs-count": (
+                None if self.release.obs_count is None else str(self.release.obs_count)
+            ),
+            "probe-token": self.probe_token,
+            "sha256": self.sha256,
+            "size": None if self.size is None else str(self.size),
+        }
+        return {key: value for key, value in fields.items() if value is not None}
+
+    @classmethod
+    def parse(cls, raw: typing.Mapping[str, object]) -> typing.Self:
+        """Read metadata `dump` wrote.
+
+        Raises:
+            ValueError: If a required field is missing or a field is invalid.
+        """
+
+        def optional(key: str) -> str | None:
+            value = raw.get(key)
+            if value is not None and (not isinstance(value, str) or not value):
+                raise ValueError(f"metadata field {key!r} is {value!r}")
+            return value
+
+        def required(key: str) -> str:
+            value = optional(key)
+            if value is None:
+                raise ValueError(f"metadata field {key!r} is missing")
+            return value
+
+        token_kind: TokenKind
+        match required("token-kind"):
+            case "etag":
+                token_kind = "etag"
+            case "last_modified":
+                token_kind = "last_modified"
+            case other:
+                raise ValueError(f"metadata field 'token-kind' is {other!r}")
+        obs_count, size = optional("release-obs-count"), optional("size")
+        return cls(
+            url=required("oecd-url"),
+            token=required("token"),
+            token_kind=token_kind,
+            last_modified=optional("last-modified"),
+            release=_Release(
+                version=required("release-version"),
+                valid_from=required("release-valid-from"),
+                obs_count=None if obs_count is None else int(obs_count),
+            ),
+            probe_token=optional("probe-token"),
+            sha256=optional("sha256"),
+            size=None if size is None else int(size),
+        )
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _StagedObject:
+    """One object in the staging bucket, as a listing describes it."""
+
+    name: str
+    size: int
+    metadata: dict[str, str]
+    created: datetime
+    generation: int
+
+
+class _Staging(typing.Protocol):
+    """The staging bucket, as an ingest reads it."""
+
+    name: str
+
+    def list(self, prefix: str) -> list[_StagedObject]:
+        """Every object whose name starts with *prefix*."""
+        ...
+
+    def download(self, obj: _StagedObject, path: Path) -> None:
+        """Write *obj*'s bytes to *path*, failing if the object changed since listed."""
+        ...
+
+    def delete(self, obj: _StagedObject) -> None:
+        """Delete *obj*, unless the object changed since listed."""
+        ...
+
+
+class _GcsStaging:
+    """The staging bucket through the Cloud Storage client and the job's account."""
+
+    def __init__(self, name: str) -> None:
+        from google.cloud import storage  # noqa: PLC0415 - the `mirror` group only
+
+        self.name = name
+        self._bucket = storage.Client().bucket(name)
+
+    def list(self, prefix: str) -> list[_StagedObject]:
+        return [
+            _StagedObject(
+                name=blob.name,
+                size=blob.size,
+                metadata=dict(blob.metadata or {}),
+                created=blob.time_created,
+                generation=blob.generation,
+            )
+            for blob in self._bucket.list_blobs(prefix=prefix)
+        ]
+
+    def download(self, obj: _StagedObject, path: Path) -> None:
+        self._bucket.blob(obj.name).download_to_filename(
+            str(path), if_generation_match=obj.generation
+        )
+
+    def delete(self, obj: _StagedObject) -> None:
+        self._bucket.blob(obj.name).delete(if_generation_match=obj.generation)
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _IngestOutcome:
+    """What an ingest did with one dataset's staged objects.
+
+    Attributes:
+        release: OECD's current release when the dataset is current after
+            the ingest, else None.
+        delete: Staged objects to delete once the manifest is published.
+        rejected: Names of the staged objects that failed a check.
+    """
+
+    release: _Release | None
+    delete: list[_StagedObject] = dataclasses.field(default_factory=list)
+    rejected: list[str] = dataclasses.field(default_factory=list)
+
+
 def _format_timestamp(value: datetime) -> str:
     return value.astimezone(UTC).strftime(_TIMESTAMP_FORMAT)
 
@@ -427,6 +658,34 @@ def _refresh(
         logger.info("Dry run: wrote nothing.")
         return failed
 
+    manifest = _publish(
+        client,
+        bucket=bucket,
+        files=files,
+        records=records,
+        manifest_etag=manifest_etag,
+        held=held,
+    )
+    if not failed:
+        _report_current(manifest, datasets=datasets, releases=confirmed)
+    return failed
+
+
+def _publish(
+    client: S3Client,
+    *,
+    bucket: str,
+    files: dict[str, MirrorFile],
+    records: dict[str, _ReleaseRecord],
+    manifest_etag: str | None,
+    held: _Held,
+) -> MirrorManifest:
+    """Write the manifest of *files* and *records* over the one the run read.
+
+    Raises:
+        RefreshConflictError: If another run took the lease over, or the
+            manifest no longer has *manifest_etag*. Nothing is written.
+    """
     # A run that outlived its lease may have had objects its entries name
     # deleted by a prune that took the lease over.
     if _etag(client, bucket=bucket, key=LOCK_KEY) != held.etag:
@@ -459,16 +718,23 @@ def _refresh(
             "nothing. Run the refresher again."
         ) from e
     logger.info(f"Wrote {MANIFEST_KEY} with {len(files)} entries.")
-    if failed:
-        return failed
-    waiting = [dataset for dataset in datasets if dataset not in confirmed]
+    return manifest
+
+
+def _report_current(
+    manifest: MirrorManifest,
+    *,
+    datasets: typing.Sequence[str],
+    releases: dict[str, _Release],
+) -> None:
+    """Log the datasets still waiting, or print the current line when none is."""
+    waiting = [dataset for dataset in datasets if dataset not in releases]
     if waiting:
         logger.info(
             f"Not current yet, waiting for OECD's new files: {', '.join(waiting)}."
         )
     else:
-        _log_current(manifest, releases=confirmed)
-    return failed
+        _log_current(manifest, releases=releases)
 
 
 def _log_current(manifest: MirrorManifest, *, releases: dict[str, _Release]) -> None:
@@ -522,23 +788,19 @@ def _refresh_dataset(
         flow_url, label, bypass_annotation_cache=True
     )
     now = _now()
+    if _stamp_if_confirmed(
+        client,
+        bucket=bucket,
+        dataset=dataset,
+        url=url,
+        release=release,
+        files=files,
+        records=records,
+        now=now,
+    ):
+        return release
     current = files.get(url)
     record = records.get(url) if current is not None else None
-
-    if current is not None and record is not None and record.confirms(release):
-        stored = _stored_size(client, bucket=bucket, key=current.object)
-        if stored == current.size:
-            files[url] = dataclasses.replace(current, checked_at=now)
-            logger.info(
-                f"{dataset}: confirmed for OECD's release {release}; stamped "
-                "checked_at without asking OECD's file server."
-            )
-            return release
-        logger.warning(
-            f"{dataset}: confirmed for OECD's release {release}, but {bucket} "
-            f"holds {current.object} at {stored} bytes, not {current.size}; "
-            "asking OECD's file server."
-        )
 
     first_seen = _first_seen(release, record=record, entry=current, now=now)
     probe = _probe_bulk_file(url)
@@ -595,53 +857,121 @@ def _refresh_dataset(
         sha256 = file_sha256(path)
         size = path.stat().st_size
         key = f"{OBJECT_PREFIX}{dataset}/{sha256}{extension}"
-        # The key names the bytes, so an object already stored at the
-        # download's size holds them.
-        if _stored_size(client, bucket=bucket, key=key) == size:
-            _renew_object(client, bucket=bucket, key=key)
-            logger.info(f"{dataset}: {bucket} already holds {key}; renewed it.")
-        else:
-            client.upload_file(
-                str(path),
-                bucket,
-                key,
-                ExtraArgs={
-                    "ContentType": _CONTENT_TYPES.get(
-                        extension, "application/octet-stream"
-                    ),
-                    "CacheControl": _OBJECT_CACHE_CONTROL,
-                },
-            )
-            logger.info(f"{dataset}: uploaded {key} ({size} bytes).")
-            _confirm_object(client, bucket=bucket, key=key, size=size)
+        _store_object(client, bucket=bucket, dataset=dataset, path=path, key=key)
 
+    _replace_entry(
+        dataset,
+        url=url,
+        files=files,
+        records=records,
+        entry=MirrorFile(
+            token=token,
+            token_kind=token_kind,
+            # The annotation's release names the probed file; bytes under any
+            # other token may be a different release.
+            label_release=label_release if token == probed else None,
+            object=key,
+            size=size,
+            sha256=sha256,
+            checked_at=now,
+            last_modified=delivery.last_modified,
+        ),
+        record=_ReleaseRecord(
+            release=release, first_seen=first_seen, confirmed_at=now, downloaded=release
+        ),
+    )
+    return release
+
+
+def _stamp_if_confirmed(
+    client: S3Client,
+    *,
+    bucket: str,
+    dataset: str,
+    url: str,
+    release: _Release,
+    files: dict[str, MirrorFile],
+    records: dict[str, _ReleaseRecord],
+    now: datetime,
+) -> bool:
+    """Stamp *url*'s ``checked_at`` if its entry is confirmed for *release*.
+
+    The entry must also name an object the bucket holds at the recorded size.
+
+    Returns:
+        Whether the entry is current and was stamped.
+    """
+    entry = files.get(url)
+    record = records.get(url) if entry is not None else None
+    if entry is None or record is None or not record.confirms(release):
+        return False
+    stored = _stored_size(client, bucket=bucket, key=entry.object)
+    if stored != entry.size:
+        logger.warning(
+            f"{dataset}: confirmed for OECD's release {release}, but {bucket} "
+            f"holds {entry.object} at {stored} bytes, not {entry.size}."
+        )
+        return False
+    files[url] = dataclasses.replace(entry, checked_at=now)
+    logger.info(
+        f"{dataset}: confirmed for OECD's release {release}; stamped "
+        "checked_at without asking OECD's file server."
+    )
+    return True
+
+
+def _store_object(
+    client: S3Client, *, bucket: str, dataset: str, path: Path, key: str
+) -> None:
+    """Put the checked file at *path* in *bucket* as *key*.
+
+    The key names the bytes, so an object already stored at the file's size
+    holds them and is renewed in place of an upload.
+
+    Raises:
+        RefreshError: If the bucket does not hold the upload at its size.
+    """
+    size = path.stat().st_size
+    if _stored_size(client, bucket=bucket, key=key) == size:
+        _renew_object(client, bucket=bucket, key=key)
+        logger.info(f"{dataset}: {bucket} already holds {key}; renewed it.")
+        return
+    extension = Path(key).suffix
+    client.upload_file(
+        str(path),
+        bucket,
+        key,
+        ExtraArgs={
+            "ContentType": _CONTENT_TYPES.get(extension, "application/octet-stream"),
+            "CacheControl": _OBJECT_CACHE_CONTROL,
+        },
+    )
+    logger.info(f"{dataset}: uploaded {key} ({size} bytes).")
+    _confirm_object(client, bucket=bucket, key=key, size=size)
+
+
+def _replace_entry(
+    dataset: str,
+    *,
+    url: str,
+    files: dict[str, MirrorFile],
+    records: dict[str, _ReleaseRecord],
+    entry: MirrorFile,
+    record: _ReleaseRecord,
+) -> None:
+    """Make *entry* and *record* the dataset's only entry, under *url*."""
     # Entries for this dataset at another URL are left over from a URL OECD
     # retired. The new entry replaces them.
     dataset_prefix = f"{OBJECT_PREFIX}{dataset}/"
     for old_url in [u for u, e in files.items() if e.object.startswith(dataset_prefix)]:
         del files[old_url]
         records.pop(old_url, None)
-
-    files[url] = MirrorFile(
-        token=token,
-        token_kind=token_kind,
-        # The annotation's release names the probed file; bytes under any
-        # other token may be a different release.
-        label_release=label_release if token == probed else None,
-        object=key,
-        size=size,
-        sha256=sha256,
-        checked_at=now,
-        last_modified=delivery.last_modified,
-    )
-    records[url] = _ReleaseRecord(
-        release=release, first_seen=first_seen, confirmed_at=now, downloaded=release
-    )
+    files[url] = entry
+    records[url] = record
     logger.info(
-        f"{dataset}: mirror now holds {token} for {url}, confirmed for OECD's "
-        f"release {release}."
+        f"{dataset}: mirror now holds {entry.token} for {url}, confirmed for "
+        f"OECD's release {record.release}."
     )
-    return release
 
 
 def _unchanged_file(
@@ -730,8 +1060,8 @@ def _refusal(dataset: str, release: _Release, request: str, url: str) -> str:
     return (
         f"OECD published {dataset} release {release}, which the mirror has not "
         f"confirmed, and OECD's file server refused the {request} for {url} "
-        "(a Cloudflare challenge, a 403 or a 429). Refresh the mirror from a "
-        "laptop with mirror/refresher/run-refresh.sh."
+        "(a Cloudflare challenge, a 403 or a 429). Refresh the mirror from "
+        "another machine with mirror/manual-refresh.sh."
     )
 
 
@@ -964,6 +1294,636 @@ def _extension(url: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Manual refresh: stage on a machine OECD serves, ingest in the job
+# ---------------------------------------------------------------------------
+
+
+def stage_mirror(
+    *, datasets: typing.Sequence[str], staging_bucket: str
+) -> tuple[list[str], list[str]]:
+    """Stage OECD's files for each of *datasets* the mirror lacks.
+
+    Runs on a machine OECD's file server serves, with the user's gcloud login
+    and no R2 credentials. A dataset the live manifest confirms for OECD's
+    current release is skipped without a request to the file server. For any
+    other, a new version token stages the checked download as
+    ``oecd/<dataset>/<sha256><ext>``, and the token the manifest already
+    holds stages a confirmation as ``oecd/<dataset>/confirm-<sha256>.json``.
+    An object already staged under the same name is left as it is.
+
+    Args:
+        datasets: `BULK_DATASETS` names to stage, in order.
+        staging_bucket: The GCS bucket to stage in.
+
+    Returns:
+        The datasets staged, and the datasets that failed, each in run order.
+        A dataset the manifest confirms is in neither.
+
+    Raises:
+        MirrorManifestError: If the live manifest is invalid.
+        OSError: If the Worker does not answer with the manifest.
+        requests.RequestException: If the manifest request fails.
+    """
+    files, records = _read_public_manifest()
+    staged: list[str] = []
+    failed: list[str] = []
+    for dataset in datasets:
+        try:
+            if _stage_dataset(
+                dataset, files=files, records=records, staging_bucket=staging_bucket
+            ):
+                staged.append(dataset)
+        except Exception:
+            logger.exception(f"{dataset}: staging failed.")
+            failed.append(dataset)
+    return staged, failed
+
+
+def _read_public_manifest() -> tuple[dict[str, MirrorFile], dict[str, _ReleaseRecord]]:
+    """The live manifest's entries and release records, read through the Worker."""
+    manifest, records = _parse_manifest_with_records(
+        _get_manifest_bytes(manifest_url(base=DEFAULT_MIRROR_BASE_URL))
+    )
+    return dict(manifest.files), records
+
+
+def _stage_dataset(
+    dataset: str,
+    *,
+    files: dict[str, MirrorFile],
+    records: dict[str, _ReleaseRecord],
+    staging_bucket: str,
+) -> bool:
+    """Stage *dataset*'s file, or a confirmation of the mirror's copy.
+
+    Returns:
+        True when an object is staged, False when the manifest confirms the
+        dataset for OECD's current release.
+
+    Raises:
+        RefreshError: If the SDMX API does not return the release, OECD's file
+            server refuses the version request or the download or answers
+            without a version token, or gcloud fails to upload.
+        BulkPayloadCorruptError: If the download is not a whole zip or
+            parquet file.
+    """
+    flow_url, label = BULK_DATASETS[dataset]
+    release = _read_release(flow_url)
+    url, _label_release = _resolve_bulk_file(
+        flow_url, label, bypass_annotation_cache=True
+    )
+    entry = files.get(url)
+    record = records.get(url) if entry is not None else None
+    if entry is not None and record is not None and record.confirms(release):
+        logger.info(
+            f"{dataset}: the mirror is confirmed for OECD's release {release}; "
+            "nothing to stage."
+        )
+        return False
+
+    probe = _probe_bulk_file(url)
+    if probe.refused:
+        raise RefreshError(_stage_refusal(dataset, "version request", url))
+    if probe.validator is None:
+        raise RefreshError(f"OECD sent no version token for {url}.")
+    probed, probed_kind = probe.validator
+    prefix = f"{OBJECT_PREFIX}{dataset}/"
+
+    if entry is not None and entry.token == probed:
+        confirmation = _StagedFile(
+            url=url,
+            token=probed,
+            token_kind=probed_kind,
+            last_modified=probe.last_modified,
+            release=release,
+        )
+        body = (
+            json.dumps(confirmation.dump(), indent=2, sort_keys=True) + "\n"
+        ).encode()
+        key = f"{prefix}confirm-{hashlib.sha256(body).hexdigest()}.json"
+        with tempfile.TemporaryDirectory(prefix="oda-mirror-") as tmp:
+            path = Path(tmp) / "confirmation.json"
+            path.write_bytes(body)
+            _stage_upload(path, bucket=staging_bucket, key=key, staged=confirmation)
+        logger.info(
+            f"{dataset}: OECD still serves {probed}, the file the mirror holds; "
+            f"staged a confirmation for release {release} as {key}."
+        )
+        return True
+
+    extension = _extension(url)
+    with tempfile.TemporaryDirectory(prefix="oda-mirror-") as tmp:
+        path = Path(tmp) / f"download{extension}"
+        try:
+            delivery = _stream_to_file(url, _DOWNLOAD_HEADERS, path)
+        except BulkDownloadHTTPError as e:
+            if not _refused(e):
+                raise
+            raise RefreshError(_stage_refusal(dataset, "download", url)) from e
+        if delivery is None or delivery.version is None:
+            raise RefreshError(
+                f"OECD served {url} with neither ETag nor Last-Modified."
+            )
+        validate_payload_or_raise(path)
+        staged = _StagedFile(
+            url=url,
+            token=delivery.version,
+            # As in `_refresh_dataset`, the kind is "etag" or "last_modified".
+            token_kind=typing.cast(TokenKind, delivery.version_kind),
+            last_modified=delivery.last_modified,
+            release=release,
+            probe_token=probed,
+            sha256=file_sha256(path),
+            size=path.stat().st_size,
+        )
+        key = f"{prefix}{staged.sha256}{extension}"
+        _stage_upload(path, bucket=staging_bucket, key=key, staged=staged)
+    logger.info(
+        f"{dataset}: staged {staged.token} of {url} for release {release} as "
+        f"{key} ({staged.size} bytes)."
+    )
+    return True
+
+
+def _stage_refusal(dataset: str, request: str, url: str) -> str:
+    """The message for a *request* OECD refused from the staging machine."""
+    return (
+        f"OECD's file server refused the {request} for {url} from this machine "
+        f"too (a Cloudflare challenge, a 403 or a 429), so {dataset} is not "
+        "staged. Run mirror/manual-refresh.sh again later or from another "
+        "network, for example without a VPN."
+    )
+
+
+def _stage_upload(path: Path, *, bucket: str, key: str, staged: _StagedFile) -> None:
+    """Upload *path* to *bucket* as *key* with *staged* as custom metadata.
+
+    ``--no-clobber`` leaves an object already staged under *key* in place.
+    Names are content addresses, so that object holds the same bytes.
+
+    Raises:
+        RefreshError: If gcloud exits non-zero.
+    """
+    destination = f"gs://{bucket}/{key}"
+    status = _gcloud(
+        [
+            "storage",
+            "cp",
+            "--no-clobber",
+            _custom_metadata_flag(staged.dump()),
+            str(path),
+            destination,
+        ]
+    )
+    if status != 0:
+        raise RefreshError(
+            f"gcloud storage cp exited {status} uploading {destination}. A 403 "
+            "or PERMISSION_DENIED above means the account gcloud uses cannot "
+            "write to the staging bucket: check it with `gcloud auth list`, and "
+            "ask a maintainer to add it to the manual refresh group."
+        )
+
+
+def _custom_metadata_flag(metadata: dict[str, str]) -> str:
+    """``--custom-metadata`` for *metadata*, with a delimiter no value holds.
+
+    Raises:
+        RefreshError: If every candidate delimiter appears in *metadata*.
+    """
+    text = "".join(f"{key}{value}" for key, value in metadata.items())
+    delimiter = next((d for d in _METADATA_DELIMITERS if d not in text), None)
+    if delimiter is None:
+        raise RefreshError(
+            f"Every delimiter in {_METADATA_DELIMITERS} appears in {metadata!r}."
+        )
+    items = delimiter.join(f"{key}={value}" for key, value in metadata.items())
+    return f"--custom-metadata=^{delimiter}^{items}"
+
+
+def _gcloud(args: list[str]) -> int:
+    """Run ``gcloud`` with *args*, its output going to this process's.
+
+    Returns:
+        gcloud's exit code.
+
+    Raises:
+        RefreshError: If gcloud is not on PATH.
+    """
+    try:
+        return subprocess.run(["gcloud", *args], check=False).returncode
+    except FileNotFoundError as e:
+        raise RefreshError("gcloud is not on PATH.") from e
+
+
+def print_status(*, datasets: typing.Sequence[str]) -> None:
+    """Print each dataset's entry in the live manifest, one line per entry."""
+    files, records = _read_public_manifest()
+    for dataset in datasets:
+        prefix = f"{OBJECT_PREFIX}{dataset}/"
+        entries = [(u, e) for u, e in files.items() if e.object.startswith(prefix)]
+        if not entries:
+            print(f"{dataset}: not in the mirror")
+        for url, entry in entries:
+            record = records.get(url)
+            if record is None:
+                state = "no release record"
+            elif record.confirmed_at is None:
+                state = (
+                    f"waiting for OECD's file for release {record.release}; a run "
+                    "after "
+                    f"{_format_timestamp(record.first_seen + RELEASE_GRACE)} "
+                    "confirms the unchanged file"
+                )
+            else:
+                state = (
+                    f"confirmed for release {record.release} at "
+                    f"{_format_timestamp(record.confirmed_at)}"
+                )
+            print(
+                f"{dataset}: checked_at {_format_timestamp(entry.checked_at)}, "
+                f"last_modified {entry.last_modified or 'unknown'}, {state}"
+            )
+
+
+def ingest_staged(
+    client: S3Client,
+    *,
+    bucket: str,
+    staging: _Staging,
+    datasets: typing.Sequence[str],
+) -> list[str]:
+    """Publish the files and confirmations a manual refresh staged.
+
+    Args:
+        client: A boto3 S3 client pointed at R2.
+        bucket: The bucket holding the mirror.
+        staging: The staging bucket.
+        datasets: `BULK_DATASETS` names to ingest, in order.
+
+    Returns:
+        The datasets that failed or had a staged object rejected, in run
+        order. A failed dataset's entry and staged objects are unchanged.
+
+    Raises:
+        RefreshConflictError: If another run holds a live lease, in which
+            case nothing is written, or the manifest or lease changed during
+            this run, in which case nothing is published and every staged
+            object is kept.
+        MirrorManifestError: If the bucket's manifest exists but is invalid.
+    """
+    held = _acquire_lease(client, bucket=bucket)
+    try:
+        return _ingest(
+            client, bucket=bucket, staging=staging, datasets=datasets, held=held
+        )
+    finally:
+        _release_lease(client, bucket=bucket, held=held)
+
+
+def _ingest(
+    client: S3Client,
+    *,
+    bucket: str,
+    staging: _Staging,
+    datasets: typing.Sequence[str],
+    held: _Held,
+) -> list[str]:
+    """`ingest_staged` under *held*."""
+    current, records, manifest_etag = _read_manifest(client, bucket=bucket)
+    files = dict(current.files) if current is not None else {}
+    failed: list[str] = []
+    confirmed: dict[str, _Release] = {}
+    done: list[_StagedObject] = []
+
+    for dataset in datasets:
+        try:
+            outcome = _ingest_dataset(
+                client,
+                bucket=bucket,
+                staging=staging,
+                dataset=dataset,
+                files=files,
+                records=records,
+            )
+        except Exception:
+            logger.exception(
+                f"{dataset}: ingest failed; its entry and staged objects are unchanged."
+            )
+            failed.append(dataset)
+            continue
+        done.extend(outcome.delete)
+        if outcome.rejected:
+            failed.append(dataset)
+        if outcome.release is not None:
+            confirmed[dataset] = outcome.release
+
+    manifest = _publish(
+        client,
+        bucket=bucket,
+        files=files,
+        records=records,
+        manifest_etag=manifest_etag,
+        held=held,
+    )
+    # A staged object left behind by a failed delete is applied again, to the
+    # same effect, or rejected by the next ingest.
+    for obj in done:
+        try:
+            staging.delete(obj)
+        except Exception:
+            logger.warning(
+                f"Could not delete gs://{staging.name}/{obj.name}.", exc_info=True
+            )
+        else:
+            logger.info(f"Deleted gs://{staging.name}/{obj.name}.")
+    if not failed:
+        _report_current(manifest, datasets=datasets, releases=confirmed)
+    return failed
+
+
+def _ingest_dataset(
+    client: S3Client,
+    *,
+    bucket: str,
+    staging: _Staging,
+    dataset: str,
+    files: dict[str, MirrorFile],
+    records: dict[str, _ReleaseRecord],
+) -> _IngestOutcome:
+    """Apply the newest of *dataset*'s staged objects that passes every check.
+
+    Objects that fail a check are rejected. Objects older than the one
+    applied are superseded. Both are deleted after the publish with the one
+    applied. With nothing applied, the dataset is current when its entry is
+    confirmed for OECD's current release, as in a refresh.
+
+    Raises:
+        RefreshError: If the SDMX API does not return the dataset's release,
+            or the bucket does not hold an object an entry names.
+    """
+    flow_url, label = BULK_DATASETS[dataset]
+    release = _read_release(flow_url)
+    url, label_release = _resolve_bulk_file(
+        flow_url, label, bypass_annotation_cache=True
+    )
+    now = _now()
+    objects = sorted(
+        staging.list(f"{OBJECT_PREFIX}{dataset}/"),
+        key=lambda obj: obj.created,
+        reverse=True,
+    )
+    rejected: list[_StagedObject] = []
+
+    with tempfile.TemporaryDirectory(prefix="oda-mirror-") as tmp:
+        for index, obj in enumerate(objects):
+            try:
+                result = _apply_staged(
+                    client,
+                    bucket=bucket,
+                    staging=staging,
+                    dataset=dataset,
+                    obj=obj,
+                    url=url,
+                    release=release,
+                    label_release=label_release,
+                    files=files,
+                    records=records,
+                    now=now,
+                    tmp=Path(tmp),
+                )
+            except StagedObjectRejectedError as e:
+                logger.error(
+                    f"{dataset}: rejected gs://{staging.name}/{obj.name}: {e} "
+                    "It is deleted after the publish."
+                )
+                rejected.append(obj)
+                continue
+            superseded = objects[index + 1 :]
+            for old in superseded:
+                logger.info(
+                    f"{dataset}: gs://{staging.name}/{old.name} is older than "
+                    f"{obj.name}; deleting it after the publish."
+                )
+            return _IngestOutcome(
+                release=result,
+                delete=[*rejected, obj, *superseded],
+                rejected=[o.name for o in rejected],
+            )
+
+    stamped = _stamp_if_confirmed(
+        client,
+        bucket=bucket,
+        dataset=dataset,
+        url=url,
+        release=release,
+        files=files,
+        records=records,
+        now=now,
+    )
+    if not stamped and not objects:
+        logger.info(
+            f"{dataset}: not confirmed for OECD's release {release}, and nothing "
+            "is staged for it."
+        )
+    return _IngestOutcome(
+        release=release if stamped else None,
+        delete=rejected,
+        rejected=[o.name for o in rejected],
+    )
+
+
+def _apply_staged(
+    client: S3Client,
+    *,
+    bucket: str,
+    staging: _Staging,
+    dataset: str,
+    obj: _StagedObject,
+    url: str,
+    release: _Release,
+    label_release: str | None,
+    files: dict[str, MirrorFile],
+    records: dict[str, _ReleaseRecord],
+    now: datetime,
+    tmp: Path,
+) -> _Release | None:
+    """Check staged *obj* and apply it to *dataset*'s entry.
+
+    Returns:
+        *release* when the entry is confirmed for it, or None while a
+        confirmation waits out `RELEASE_GRACE`.
+
+    Raises:
+        StagedObjectRejectedError: If *obj* fails a check. Nothing changed.
+        RefreshError: If the bucket does not hold the upload, or the object
+            the entry a confirmation names, at its size.
+    """
+    name = obj.name.removeprefix(f"{OBJECT_PREFIX}{dataset}/")
+    if match := _STAGED_FILE_RE.fullmatch(name):
+        staged = _parse_staged(obj.metadata, url=url, release=release)
+        sha256, extension = match["sha256"], match["extension"]
+        if extension != _extension(url):
+            raise StagedObjectRejectedError(
+                f"its extension {extension!r} is not that of {url}."
+            )
+        if staged.sha256 != sha256:
+            raise StagedObjectRejectedError(
+                f"its metadata gives SHA-256 {staged.sha256}, not {sha256}."
+            )
+        if staged.size != obj.size:
+            raise StagedObjectRejectedError(
+                f"it holds {obj.size} bytes, and its metadata gives {staged.size}."
+            )
+        key = f"{OBJECT_PREFIX}{dataset}/{sha256}{extension}"
+        path = tmp / f"staged{extension}"
+        try:
+            _download_checked(staging, obj, path, sha256=sha256)
+            try:
+                validate_payload_or_raise(path)
+            except BulkPayloadCorruptError as e:
+                raise StagedObjectRejectedError(
+                    f"it is not a whole zip or parquet file: {e}"
+                ) from e
+            _store_object(client, bucket=bucket, dataset=dataset, path=path, key=key)
+        finally:
+            path.unlink(missing_ok=True)
+        entry = files.get(url)
+        first_seen = _first_seen(
+            release,
+            record=records.get(url) if entry is not None else None,
+            entry=entry,
+            now=now,
+        )
+        _replace_entry(
+            dataset,
+            url=url,
+            files=files,
+            records=records,
+            entry=MirrorFile(
+                token=staged.token,
+                token_kind=staged.token_kind,
+                label_release=(
+                    label_release if staged.token == staged.probe_token else None
+                ),
+                object=key,
+                size=obj.size,
+                sha256=sha256,
+                checked_at=now,
+                last_modified=staged.last_modified,
+            ),
+            record=_ReleaseRecord(
+                release=release,
+                first_seen=first_seen,
+                confirmed_at=now,
+                downloaded=release,
+            ),
+        )
+        return release
+
+    if match := _STAGED_CONFIRMATION_RE.fullmatch(name):
+        if obj.size > _CONFIRMATION_MAX_BYTES:
+            raise StagedObjectRejectedError(
+                f"it holds {obj.size} bytes, more than a confirmation."
+            )
+        path = tmp / "confirmation.json"
+        try:
+            _download_checked(staging, obj, path, sha256=match["sha256"])
+            body = path.read_bytes()
+        finally:
+            path.unlink(missing_ok=True)
+        try:
+            raw = json.loads(body)
+        except ValueError as e:
+            raise StagedObjectRejectedError(f"it is not JSON: {e}") from e
+        if not isinstance(raw, dict):
+            raise StagedObjectRejectedError("it is not a JSON object.")
+        staged = _parse_staged(raw, url=url, release=release)
+        entry = files.get(url)
+        if entry is None:
+            raise StagedObjectRejectedError(f"the manifest has no entry for {url}.")
+        if entry.token != staged.token:
+            raise StagedObjectRejectedError(
+                f"it confirms {staged.token}, but the mirror holds {entry.token}."
+            )
+        stored = _stored_size(client, bucket=bucket, key=entry.object)
+        if stored != entry.size:
+            raise RefreshError(
+                f"{bucket} holds {entry.object} at {stored} bytes, not "
+                f"{entry.size}, so a confirmation cannot stand in for the file. "
+                "Run the refresher with R2 credentials from a machine OECD's "
+                "file server serves."
+            )
+        record = records.get(url)
+        return _unchanged_file(
+            dataset,
+            url=url,
+            entry=entry,
+            files=files,
+            records=records,
+            release=release,
+            first_seen=_first_seen(release, record=record, entry=entry, now=now),
+            label_release=label_release,
+            last_modified=staged.last_modified,
+            now=now,
+        )
+
+    raise StagedObjectRejectedError(
+        "its name is neither <sha256><extension> nor confirm-<sha256>.json."
+    )
+
+
+def _parse_staged(
+    raw: typing.Mapping[str, object], *, url: str, release: _Release
+) -> _StagedFile:
+    """The staged facts in *raw*, checked against OECD's current *url* and *release*.
+
+    Raises:
+        StagedObjectRejectedError: If *raw* is invalid, or names another URL
+            or release.
+    """
+    try:
+        staged = _StagedFile.parse(raw)
+    except ValueError as e:
+        raise StagedObjectRejectedError(f"its metadata is invalid: {e}.") from e
+    if staged.url != url:
+        raise StagedObjectRejectedError(
+            f"it was staged for {staged.url}, but OECD now names {url}."
+        )
+    if staged.release != release:
+        raise StagedObjectRejectedError(
+            f"it was staged for OECD's release {staged.release}, and OECD's "
+            f"current release is {release}. Run mirror/manual-refresh.sh again."
+        )
+    return staged
+
+
+def _download_checked(
+    staging: _Staging, obj: _StagedObject, path: Path, *, sha256: str
+) -> None:
+    """Download *obj* to *path* and check its size and SHA-256.
+
+    Raises:
+        StagedObjectRejectedError: If the bytes have another size or SHA-256.
+    """
+    staging.download(obj, path)
+    size = path.stat().st_size
+    if size != obj.size:
+        raise StagedObjectRejectedError(
+            f"its download holds {size} bytes, not {obj.size}."
+        )
+    actual = file_sha256(path)
+    if actual != sha256:
+        raise StagedObjectRejectedError(
+            f"its bytes have SHA-256 {actual}, not the {sha256} its name gives."
+        )
+
+
+def _staging_from_env() -> _Staging:
+    """The staging bucket named by `STAGING_BUCKET_ENV_VAR`, through Cloud Storage."""
+    return _GcsStaging(os.environ.get(STAGING_BUCKET_ENV_VAR) or DEFAULT_STAGING_BUCKET)
+
+
+# ---------------------------------------------------------------------------
 # Bucket access
 # ---------------------------------------------------------------------------
 
@@ -983,7 +1943,18 @@ def _read_manifest(
     except client.exceptions.NoSuchKey:
         logger.info(f"No {MANIFEST_KEY} in {bucket}; starting an empty manifest.")
         return None, {}, None
-    body = response["Body"].read()
+    manifest, records = _parse_manifest_with_records(response["Body"].read())
+    return manifest, records, response["ETag"]
+
+
+def _parse_manifest_with_records(
+    body: bytes,
+) -> tuple[MirrorManifest, dict[str, _ReleaseRecord]]:
+    """The manifest in *body* and its entries' release records.
+
+    Raises:
+        MirrorManifestError: If the manifest or a release record is invalid.
+    """
     manifest = parse_manifest(body)
     # `parse_manifest` has checked that every entry is a JSON object.
     raw_files = json.loads(body)["files"]
@@ -992,7 +1963,7 @@ def _read_manifest(
         for url, raw in raw_files.items()
         if (record := _ReleaseRecord.parse(raw, url=url)) is not None
     }
-    return manifest, records, response["ETag"]
+    return manifest, records
 
 
 def _dump_manifest(manifest: MirrorManifest, records: dict[str, _ReleaseRecord]) -> str:
@@ -1160,7 +2131,13 @@ def _require_env(name: str) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Run a refresh or a prune and return the process exit code."""
+    """Run a refresh, prune, stage, ingest or status and return the exit code.
+
+    ``--stage`` exits 0 when it staged every dataset that needed it,
+    `EXIT_NOTHING_TO_STAGE` when every dataset is current, `EXIT_PARTLY_STAGED`
+    when it staged some and others failed, and 1 when it staged nothing and
+    something failed. Every other mode exits 0 or 1.
+    """
     parser = argparse.ArgumentParser(
         description="Refresh the R2 mirror of OECD bulk files."
     )
@@ -1169,7 +2146,8 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Log what would change and write nothing to the bucket.",
     )
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--prune",
         action="store_true",
         help=(
@@ -1177,34 +2155,107 @@ def main(argv: list[str] | None = None) -> int:
             "than seven days, in place of a refresh."
         ),
     )
+    mode.add_argument(
+        "--stage",
+        action="store_true",
+        help=(
+            "Download what the mirror lacks from OECD on this machine and stage "
+            "it in the staging bucket with gcloud. Needs no R2 credentials."
+        ),
+    )
+    mode.add_argument(
+        "--ingest-staged",
+        action="store_true",
+        help="Check what --stage staged and publish it to the mirror.",
+    )
+    mode.add_argument(
+        "--status",
+        action="store_true",
+        help="Print each dataset's entry in the live manifest.",
+    )
     parser.add_argument(
         "--dataset",
         action="append",
         choices=sorted(BULK_DATASETS),
-        help="Refresh or prune only this dataset. Repeat for more. Default: all.",
+        help="Act on only this dataset. Repeat for more. Default: all.",
     )
     args = parser.parse_args(argv)
+    if args.dry_run and (args.stage or args.ingest_staged or args.status):
+        parser.error("--dry-run applies only to a refresh or a prune.")
 
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
     )
     # The refresher reads OECD itself, bypassing its own mirror.
     os.environ[MIRROR_ENV_VAR] = "off"
+    datasets = args.dataset or list(BULK_DATASETS)
 
-    run = prune_mirror if args.prune else refresh_mirror
+    if args.stage or args.status:
+        return _run_without_r2(stage=args.stage, datasets=datasets)
+    return _run_with_r2(
+        ingest=args.ingest_staged,
+        prune=args.prune,
+        dry_run=args.dry_run,
+        datasets=datasets,
+    )
+
+
+def _run_without_r2(*, stage: bool, datasets: list[str]) -> int:
+    """Run ``--stage``, or ``--status`` when *stage* is False."""
     try:
-        result = run(
-            _client_from_env(),
-            bucket=os.environ.get("R2_BUCKET") or DEFAULT_BUCKET,
-            datasets=args.dataset or list(BULK_DATASETS),
-            dry_run=args.dry_run,
+        if not stage:
+            print_status(datasets=datasets)
+            return 0
+        staged, failed = stage_mirror(
+            datasets=datasets,
+            staging_bucket=(
+                os.environ.get(STAGING_BUCKET_ENV_VAR) or DEFAULT_STAGING_BUCKET
+            ),
         )
+    except (OSError, requests.RequestException, MirrorManifestError) as e:
+        logger.error(
+            f"Could not read {manifest_url(base=DEFAULT_MIRROR_BASE_URL)}: {e}"
+        )
+        return 1
+    return _stage_exit_code(staged, failed)
+
+
+def _run_with_r2(
+    *, ingest: bool, prune: bool, dry_run: bool, datasets: list[str]
+) -> int:
+    """Run ``--ingest-staged``, ``--prune`` or a refresh against R2."""
+    client = _client_from_env()
+    bucket = os.environ.get("R2_BUCKET") or DEFAULT_BUCKET
+    try:
+        if ingest:
+            failed = ingest_staged(
+                client, bucket=bucket, staging=_staging_from_env(), datasets=datasets
+            )
+        elif prune:
+            prune_mirror(client, bucket=bucket, datasets=datasets, dry_run=dry_run)
+            failed = []
+        else:
+            failed = refresh_mirror(
+                client, bucket=bucket, datasets=datasets, dry_run=dry_run
+            )
     except RefreshConflictError as e:
         logger.error(str(e))
         return 1
-    if not args.prune and result:
-        logger.error(f"Failed datasets: {', '.join(result)}.")
+    if failed:
+        logger.error(f"Failed datasets: {', '.join(failed)}.")
         return 1
+    return 0
+
+
+def _stage_exit_code(staged: list[str], failed: list[str]) -> int:
+    """The exit code of ``--stage`` for its *staged* and *failed* datasets."""
+    if failed:
+        logger.error(f"Not staged: {', '.join(failed)}.")
+        return EXIT_PARTLY_STAGED if staged else 1
+    if not staged:
+        logger.info("The mirror holds OECD's current release of every dataset checked.")
+        return EXIT_NOTHING_TO_STAGE
+    logger.info(f"Staged: {', '.join(staged)}.")
     return 0
 
 
