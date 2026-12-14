@@ -1,8 +1,8 @@
 # Bulk-file mirror
 
-The mirror serves byte-identical copies of OECD's bulk files at `https://bulk.developmentfinance.org/oecd/`. `oda_reader` reads it when OECD's file server challenges a download. This directory holds the two parts a maintainer runs:
+The mirror serves byte-identical copies of OECD's bulk files at `https://bulk.developmentfinance.org/oecd/`. `oda_reader` reads it when OECD's file server challenges a download. This directory holds the three parts a maintainer runs:
 
-- `refresher/` and `scripts/mirror/refresh_oecd_mirror.py` copy OECD's files into the R2 bucket `developmentfinance-bulk` and write `oecd/manifest.json`. They run on a maintainer's Mac, because OECD challenges GitHub Actions, Cloudflare Workers, and Cloud Run.
+- `scripts/mirror/refresh_oecd_mirror.py` copies OECD's files into the R2 bucket `developmentfinance-bulk` and writes `oecd/manifest.json`. `cloudrun/` runs it daily as a Cloud Run job in `prod-fin-observatory`, and `refresher/` runs it on a maintainer's Mac as the fallback. OECD's file server has challenged Cloud Run before, so the laptop job stays installed.
 - `worker/` is the Cloudflare Worker that serves the bucket on the custom domain and rate limits each client IP.
 
 ## R2 credentials
@@ -15,6 +15,77 @@ security add-generic-password -s oda-mirror-r2 -a secret-access-key -w
 ```
 
 `refresher/run-refresh.sh` reads these two items. The account id `8b994c58b2ba94f032bbe3bc3fd97d52` is set in that script.
+
+The Cloud Run job reads the same two values from the Secret Manager secrets `oda-mirror-r2-access-key-id` and `oda-mirror-r2-secret-access-key` in `prod-fin-observatory`. R2's S3 secret access key is the SHA-256 hex digest of the API token's value, so `oda-mirror-r2-secret-access-key` holds that digest, the same string as the Keychain item `secret-access-key`. After rotating the token, update both copies. Run these commands in a separate Terminal window, outside Claude Code: a `!` command there gets no standard input, so `--data-file=-` would store an empty secret.
+
+```bash
+security find-generic-password -s oda-mirror-r2 -a access-key-id -w | tr -d '\n' \
+  | gcloud secrets versions add oda-mirror-r2-access-key-id --project prod-fin-observatory --data-file=-
+security find-generic-password -s oda-mirror-r2 -a secret-access-key -w | tr -d '\n' \
+  | gcloud secrets versions add oda-mirror-r2-secret-access-key --project prod-fin-observatory --data-file=-
+```
+
+## Cloud Run job
+
+The Cloud Run job `oda-mirror-refresh` in `prod-fin-observatory` (europe-west1) runs the refresher once a day. The Cloud Scheduler job `oda-mirror-refresh-daily` starts it at 05:30 UTC through the Cloud Run Admin API, as the service account `oda-mirror-scheduler`. The job runs as `oda-mirror-refresher`, which can read only the two R2 secrets. It has 2 CPUs and 4 GiB of memory, because Cloud Run keeps temporary files in memory and the CRS file is 1.18 GB. It stops after an hour and does not retry, so a run that OECD challenges shows as one failed execution.
+
+### Deploy
+
+`cloudrun/deploy.sh` creates or updates every resource: the APIs, both service accounts and their roles, the job, the scheduler job, and the two alert policies. It builds the image with Cloud Build from `cloudrun/Dockerfile`, so it needs no local Docker. Run it from a clean checkout of `origin/main`, after each release that changes `oda_reader` or the refresher:
+
+```bash
+git fetch origin && git checkout --detach origin/main
+mirror/cloudrun/deploy.sh --dry-run   # print every gcloud command
+mirror/cloudrun/deploy.sh
+```
+
+The script refuses a checkout with uncommitted changes or a `HEAD` other than `origin/main`. `--allow-unclean` builds from the working tree as it is. The deploying account needs to manage Cloud Run, Cloud Scheduler, IAM service accounts, Secret Manager policies, and Monitoring alert policies in the project.
+
+To build and try the image locally from the repository root:
+
+```bash
+docker build -f mirror/cloudrun/Dockerfile -t oda-mirror-refresh .
+docker run --rm oda-mirror-refresh --help
+```
+
+### Run it by hand
+
+```bash
+gcloud run jobs execute oda-mirror-refresh --region europe-west1 --project prod-fin-observatory --wait
+gcloud run jobs execute oda-mirror-refresh --region europe-west1 --project prod-fin-observatory --args=--dry-run
+```
+
+Arguments after `--args` go to the refresher, comma-separated, for example `--args=--dataset,dac1`.
+
+### Alerts
+
+Two alert policies email `dfo-alerts@one.org`. Their text, in `cloudrun/policy-*.json`, carries the steps below.
+
+- `oda-mirror-refresh Job execution failed` fires when an execution exits non-zero, usually because OECD challenged one or more files or a run found another run's lease. It closes after an hour.
+- `oda-mirror-refresh Job not succeeding` fires when no execution has succeeded for 36 hours, which covers a failed run that nobody fixed and a scheduler that stopped starting the job. It closes after seven days or when a run succeeds.
+
+To respond:
+
+1. Check whether the mirror is already current, since the 09:30 laptop run may have refreshed it. A laptop success does not close a Cloud Run alert; the next successful execution does.
+
+   ```bash
+   curl -s https://bulk.developmentfinance.org/oecd/manifest.json | jq '.generated_at, [.files[] | .checked_at]'
+   ```
+
+1. Find the failed execution and read its log:
+
+   ```bash
+   gcloud run jobs executions list --job oda-mirror-refresh --region europe-west1 --project prod-fin-observatory --limit 5
+   gcloud run jobs executions describe EXECUTION --region europe-west1 --project prod-fin-observatory
+   ```
+
+   In Logs Explorer, filter on `resource.type="cloud_run_job"`, `resource.labels.job_name="oda-mirror-refresh"`, and `labels."run.googleapis.com/execution_name"="EXECUTION"`. A failed dataset logs `<dataset>: refresh failed; its entry is unchanged.` with a traceback. A 403 in the traceback means OECD's file server sent a Cloudflare challenge.
+
+1. Run the job again with `gcloud run jobs execute oda-mirror-refresh --region europe-west1 --project prod-fin-observatory --wait`. Anyone with access to the project can do this.
+
+1. Only if the logs show a Cloudflare challenge, run `mirror/refresher/run-refresh.sh` from a clone of `main` on a Mac that holds the Keychain items, and check `~/Library/Logs/oda-mirror-refresh.log` for exit code 0.
+
+A run that stops with `Another refresh holds locks/oecd-refresh.json` found another run's lease. The message names the holder and the expiry time. Either that run is still going, or it was killed before it released the lease, for example by the job's one-hour timeout. Wait for the running one to finish, or retry after the expiry time. The section below says how to clear a lease by hand.
 
 ## Run the refresher by hand
 
@@ -31,7 +102,7 @@ uv run --group mirror python -m scripts.mirror.refresh_oecd_mirror [--dry-run] [
 
 A run probes each file's version token and downloads only files whose token changed or whose object the bucket no longer holds at the recorded size. It refuses a download that is not a whole zip or parquet file. It exits 1 if any dataset failed, after refreshing the others. A failed dataset keeps its previous manifest entry.
 
-One run at a time holds the lease `locks/oecd-refresh.json` in the bucket, which records the run's owner id, host, start time, and expiry six hours later. A second run that finds a live lease exits 1 with the holder and expiry in its message and writes nothing. A run publishes the manifest only if no other process changed it since the run read it, and otherwise exits 1 without publishing or deleting anything. A run that crashes leaves its lease live until it expires. If you are sure no refresh is running, clear it from `mirror/worker` with `npx wrangler r2 object delete developmentfinance-bulk/locks/oecd-refresh.json --remote`.
+One run at a time holds the lease `locks/oecd-refresh.json` in the bucket, which records the run's owner id, host, start time, and expiry two hours later. A second run that finds a live lease exits 1 with the holder and expiry in its message and writes nothing. A run publishes the manifest only if no other process changed it since the run read it, and otherwise exits 1 without publishing or deleting anything. A run that crashes leaves its lease live until it expires. If you are sure no refresh is running, clear it from `mirror/worker` with `npx wrangler r2 object delete developmentfinance-bulk/locks/oecd-refresh.json --remote`.
 
 To run the same wrapper the daily job uses, which reads the Keychain and writes the log:
 
@@ -39,9 +110,9 @@ To run the same wrapper the daily job uses, which reads the Keychain and writes 
 mirror/refresher/run-refresh.sh [--dry-run]
 ```
 
-## Daily job
+## Laptop fallback job
 
-The launchd job `org.developmentfinance.oda-mirror-refresh` runs `refresher/run-refresh.sh` at 07:30 local time. If the Mac is asleep then, launchd runs the job at the next wake. The script appends timestamped output to `~/Library/Logs/oda-mirror-refresh.log` and posts a macOS notification when the refresher exits non-zero. Anything the script itself fails to log, such as an error before it opens the log, goes to `~/Library/Logs/oda-mirror-refresh.launchd.log`.
+The launchd job `org.developmentfinance.oda-mirror-refresh` runs `refresher/run-refresh.sh` at 09:30 local time, after the Cloud Run job. When the Cloud Run run succeeded, the laptop run finds every token unchanged and only stamps `checked_at`. The lease keeps the two from writing at once. If the Mac is asleep then, launchd runs the job at the next wake. The script appends timestamped output to `~/Library/Logs/oda-mirror-refresh.log` and posts a macOS notification when the refresher exits non-zero. Anything the script itself fails to log, such as an error before it opens the log, goes to `~/Library/Logs/oda-mirror-refresh.launchd.log`.
 
 The refresher imports the `oda_reader` in its checkout, so `run-refresh.sh` refuses to run unless that checkout is on `main`. Keep a dedicated clone of `main` for the job, and pull it after each release. Set `ODA_MIRROR_ALLOW_BRANCH=1` to run the wrapper from another branch by hand.
 
