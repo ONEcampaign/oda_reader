@@ -62,7 +62,7 @@ CURRENT_METRIC="oda_mirror_current"
 STAGING_BUCKET_NAME="$PROJECT-oda-mirror-staging"
 # The Google group whose members may run mirror/manual-refresh.sh, as group@domain.
 # While empty, the script grants the group nothing and prints a warning.
-MANUAL_REFRESH_GROUP=""
+MANUAL_REFRESH_GROUP="dfo-mirror-refreshers@one.org"
 
 RUNNER_SA="$RUNNER_SA_NAME@$PROJECT.iam.gserviceaccount.com"
 SCHEDULER_SA="$SCHEDULER_SA_NAME@$PROJECT.iam.gserviceaccount.com"
