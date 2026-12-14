@@ -6,23 +6,32 @@ and the bucket holds the entry's object at its recorded size, it stamps the
 entry's ``checked_at`` and ``label_release``, and fills its ``last_modified``
 from the probe when the entry lacks one. Otherwise it downloads the file
 from OECD, checks that it is a whole zip or parquet file, uploads it to
-``oecd/<dataset>/<sha256><ext>`` unless the bucket already holds it, and
-replaces the entry.
-It writes the manifest last, then deletes each replaced dataset's objects
-other than those the manifest names, the previous one, and any written in the
-last 24 hours.
+``oecd/<dataset>/<sha256><ext>``, and replaces the entry. When the bucket
+already holds that object it is copied onto itself in place of the upload, so
+its write time is new and a prune keeps it. It writes the manifest last. A refresh deletes nothing,
+so a replaced object stays in the bucket until a prune removes it.
 
-One run at a time holds the lease ``locks/oecd-refresh.json``, outside the
-prefix the Worker serves. A run takes it with a conditional write and exits 1
-without touching the bucket while another run's lease is live. A lease expires
-90 minutes after it was taken, and a run that finds an expired or released
-lease takes it over. The manifest is published only if it still has the ETag
-read at the start of the run; otherwise the run exits 1 without publishing or
-pruning.
+``--prune`` runs a prune in place of a refresh. It deletes each dataset's
+objects that the live manifest does not name and that were written more than
+seven days ago. Before each delete it checks that the manifest still has the
+ETag it read and that the lease is still its own, and stops with exit 1 at the
+first change, so it never deletes an object a newer manifest names.
+
+One run at a time, refresh or prune, holds the lease
+``locks/oecd-refresh.json``, outside the prefix the Worker serves. A run takes
+it with a conditional write and exits 1 without touching the bucket while
+another run's lease is live. A lease expires 90 minutes after it was taken,
+and a run that finds an expired or released lease takes it over. The manifest
+is published only if it still has the ETag read at the start of the run and
+the lease is still the run's own; otherwise the run exits 1 without
+publishing.
 
 A dataset OECD challenges, or that fails for any other reason, keeps its
 entry unchanged, ``checked_at`` included. The script refreshes the other
-datasets, writes the manifest, and exits 1.
+datasets, writes the manifest, and exits 1. A run that publishes the manifest
+with every dataset refreshed prints one JSON line to standard output whose
+``event`` is ``oda_mirror_manifest_published``. The Cloud Run alert
+``oda-mirror-refresh Job not succeeding`` counts these lines.
 
 The current manifest is read through the S3 API, so a run works while the
 Worker serving the public URL is down.
@@ -32,6 +41,8 @@ Usage:
     uv run --group mirror python -m scripts.mirror.refresh_oecd_mirror --dry-run
     uv run --group mirror python -m scripts.mirror.refresh_oecd_mirror \\
         --dataset dac1 --dataset dac2a
+    uv run --group mirror python -m scripts.mirror.refresh_oecd_mirror \\
+        --prune [--dry-run]
 
 Environment:
     R2_ACCOUNT_ID: Cloudflare account id; the S3 endpoint is
@@ -88,8 +99,12 @@ LOCK_KEY = "locks/oecd-refresh.json"
 # lease, and short enough that a lease left by a killed 05:30 UTC run has
 # expired by the laptop run at 09:30 local, 07:30 UTC in summer.
 LOCK_TTL = timedelta(minutes=90)
-# An object written this recently may belong to a run still in progress.
-PRUNE_MIN_AGE = timedelta(hours=24)
+# An object written this recently may belong to a run still in progress, or
+# be named by a manifest a reader fetched before the current one.
+PRUNE_MIN_AGE = timedelta(days=7)
+# The `event` of the JSON line a complete publish prints. The log-based metric
+# in mirror/cloudrun/deploy.sh matches on it.
+PUBLISHED_EVENT = "oda_mirror_manifest_published"
 
 _OBJECT_CACHE_CONTROL = "public, max-age=31536000, immutable"
 _MANIFEST_CACHE_CONTROL = "public, max-age=300"
@@ -161,14 +176,6 @@ class _Held:
     etag: str
 
 
-@dataclasses.dataclass(frozen=True, slots=True)
-class _Replacement:
-    """A dataset whose object changed, with the objects its prune keeps."""
-
-    dataset: str
-    keep: frozenset[str]
-
-
 def _now() -> datetime:
     return datetime.now(UTC)
 
@@ -198,17 +205,17 @@ def refresh_mirror(
 
     Raises:
         RefreshConflictError: If another run holds a live lease, in which
-            case nothing is written, or the manifest changed during this run,
-            in which case nothing is published or pruned.
+            case nothing is written, or the manifest or lease changed during
+            this run, in which case nothing is published.
         MirrorManifestError: If the bucket's manifest exists but is invalid.
             Nothing but the lease is written.
     """
     if dry_run:
-        return _refresh(client, bucket=bucket, datasets=datasets, dry_run=True)
+        return _refresh(client, bucket=bucket, datasets=datasets, held=None)
 
     held = _acquire_lease(client, bucket=bucket)
     try:
-        return _refresh(client, bucket=bucket, datasets=datasets, dry_run=False)
+        return _refresh(client, bucket=bucket, datasets=datasets, held=held)
     finally:
         _release_lease(client, bucket=bucket, held=held)
 
@@ -218,17 +225,17 @@ def _refresh(
     *,
     bucket: str,
     datasets: typing.Sequence[str],
-    dry_run: bool,
+    held: _Held | None,
 ) -> list[str]:
-    """`refresh_mirror` without the lease."""
+    """`refresh_mirror` under *held*, or a dry run when *held* is None."""
+    dry_run = held is None
     current, manifest_etag = _read_manifest(client, bucket=bucket)
     files = dict(current.files) if current is not None else {}
-    replacements: list[_Replacement] = []
     failed: list[str] = []
 
     for dataset in datasets:
         try:
-            replacement = _refresh_dataset(
+            _refresh_dataset(
                 client, bucket=bucket, dataset=dataset, files=files, dry_run=dry_run
             )
         except Exception:
@@ -236,17 +243,21 @@ def _refresh(
             # exits non-zero.
             logger.exception(f"{dataset}: refresh failed; its entry is unchanged.")
             failed.append(dataset)
-            continue
-        if replacement is not None:
-            replacements.append(replacement)
 
-    if dry_run:
+    if held is None:
         logger.info("Dry run: wrote nothing.")
         return failed
 
+    # A run that outlived its lease may have had objects its entries name
+    # deleted by a prune that took the lease over.
+    if _etag(client, bucket=bucket, key=LOCK_KEY) != held.etag:
+        raise RefreshConflictError(
+            f"Another run took over {LOCK_KEY} during this run, so the run "
+            "published nothing. Run the refresher again."
+        )
     manifest = MirrorManifest(generated_at=_now(), attribution=ATTRIBUTION, files=files)
     # Publish only over the manifest this run started from, so a concurrent
-    # write is never lost and the prune below matches what readers see.
+    # write is never lost.
     condition = (
         {"IfMatch": manifest_etag}
         if manifest_etag is not None
@@ -265,20 +276,30 @@ def _refresh(
         if not _condition_failed(e):
             raise
         raise RefreshConflictError(
-            f"{MANIFEST_KEY} changed during this run, so the run published and "
-            "pruned nothing. Run the refresher again."
+            f"{MANIFEST_KEY} changed during this run, so the run published "
+            "nothing. Run the refresher again."
         ) from e
     logger.info(f"Wrote {MANIFEST_KEY} with {len(files)} entries.")
-
-    published = {entry.object for entry in files.values()}
-    for replacement in replacements:
-        _prune(
-            client,
-            bucket=bucket,
-            dataset=replacement.dataset,
-            keep=published | replacement.keep,
-        )
+    if not failed:
+        _log_published(manifest, datasets=datasets)
     return failed
+
+
+def _log_published(manifest: MirrorManifest, *, datasets: typing.Sequence[str]) -> None:
+    """Print the JSON line that records a publish with every dataset refreshed.
+
+    Cloud Run parses a JSON line on standard output into ``jsonPayload``, which
+    the log-based metric behind the "not succeeding" alert filters on.
+    """
+    line = {
+        "severity": "INFO",
+        "message": f"Published {MANIFEST_KEY} with every dataset refreshed.",
+        "event": PUBLISHED_EVENT,
+        "generated_at": manifest.generated_at.isoformat(),
+        "datasets": list(datasets),
+        "entries": len(manifest.files),
+    }
+    print(json.dumps(line), flush=True)
 
 
 def _refresh_dataset(
@@ -288,11 +309,8 @@ def _refresh_dataset(
     dataset: str,
     files: dict[str, MirrorFile],
     dry_run: bool,
-) -> _Replacement | None:
-    """Bring *dataset*'s entry in *files* up to date with OECD.
-
-    Updates *files* in place. Returns the replacement when a new object
-    backs the entry, or None when the entry was only stamped.
+) -> None:
+    """Bring *dataset*'s entry in *files* up to date with OECD, in place.
 
     Raises:
         RefreshError: If OECD refuses the version request or answers it
@@ -328,7 +346,7 @@ def _refresh_dataset(
                 ),
             )
             logger.info(f"{dataset}: unchanged at {probed}; stamped checked_at.")
-            return None
+            return
         logger.warning(
             f"{dataset}: unchanged at {probed}, but {bucket} holds "
             f"{current.object} at {stored} bytes, not {current.size}; "
@@ -338,7 +356,7 @@ def _refresh_dataset(
     if dry_run:
         held = current.token if current is not None else "nothing"
         logger.info(f"{dataset}: would download {url} ({probed}; mirror holds {held}).")
-        return None
+        return
 
     started = _now()
     extension = _extension(url)
@@ -360,7 +378,8 @@ def _refresh_dataset(
         # The key names the bytes, so an object already stored at the
         # download's size holds them.
         if _stored_size(client, bucket=bucket, key=key) == size:
-            logger.info(f"{dataset}: {bucket} already holds {key}; skipping upload.")
+            _renew_object(client, bucket=bucket, key=key)
+            logger.info(f"{dataset}: {bucket} already holds {key}; renewed it.")
         else:
             client.upload_file(
                 str(path),
@@ -377,11 +396,9 @@ def _refresh_dataset(
             _confirm_object(client, bucket=bucket, key=key, size=size)
 
     # Entries for this dataset at another URL are left over from a URL OECD
-    # retired. The new entry replaces them, and their objects count as the
-    # previous one for pruning.
+    # retired. The new entry replaces them.
     dataset_prefix = f"{OBJECT_PREFIX}{dataset}/"
-    previous = {u: e for u, e in files.items() if e.object.startswith(dataset_prefix)}
-    for old_url in previous:
+    for old_url in [u for u, e in files.items() if e.object.startswith(dataset_prefix)]:
         del files[old_url]
 
     files[url] = MirrorFile(
@@ -397,8 +414,102 @@ def _refresh_dataset(
         last_modified=delivery.last_modified,
     )
     logger.info(f"{dataset}: mirror now holds {token} for {url}.")
-    keep = frozenset({key, *(e.object for e in previous.values())})
-    return _Replacement(dataset=dataset, keep=keep)
+
+
+# ---------------------------------------------------------------------------
+# Prune
+# ---------------------------------------------------------------------------
+
+
+def prune_mirror(
+    client: S3Client,
+    *,
+    bucket: str,
+    datasets: typing.Sequence[str],
+    dry_run: bool,
+) -> list[str]:
+    """Delete *datasets*' objects the live manifest does not name.
+
+    Only objects written more than `PRUNE_MIN_AGE` ago are deleted. Before each
+    delete the prune checks that the manifest still has the ETag it read and
+    that the lease still has the ETag this run wrote, so it never deletes an
+    object a manifest published during the prune names.
+
+    Args:
+        client: A boto3 S3 client pointed at R2.
+        bucket: The bucket holding the mirror.
+        datasets: `BULK_DATASETS` names whose objects to prune.
+        dry_run: If True, log what would be deleted, take no lease, and write
+            nothing.
+
+    Returns:
+        The keys deleted, or that would be deleted on a dry run.
+
+    Raises:
+        RefreshConflictError: If another run holds a live lease, in which case
+            nothing is written, or the manifest or lease changed during the
+            prune, in which case the prune stops before its next delete.
+        MirrorManifestError: If the bucket's manifest exists but is invalid.
+            Nothing is deleted.
+    """
+    if dry_run:
+        return _prune(client, bucket=bucket, datasets=datasets, held=None)
+
+    held = _acquire_lease(client, bucket=bucket)
+    try:
+        return _prune(client, bucket=bucket, datasets=datasets, held=held)
+    finally:
+        _release_lease(client, bucket=bucket, held=held)
+
+
+def _prune(
+    client: S3Client,
+    *,
+    bucket: str,
+    datasets: typing.Sequence[str],
+    held: _Held | None,
+) -> list[str]:
+    """`prune_mirror` under *held*, or a dry run when *held* is None."""
+    manifest, manifest_etag = _read_manifest(client, bucket=bucket)
+    if manifest is None:
+        # Without a manifest every object looks unnamed.
+        logger.warning(f"No {MANIFEST_KEY} in {bucket}; pruned nothing.")
+        return []
+
+    named = {entry.object for entry in manifest.files.values()}
+    cutoff = _now() - PRUNE_MIN_AGE
+    paginator = client.get_paginator("list_objects_v2")
+    stale = [
+        item["Key"]
+        for dataset in datasets
+        for page in paginator.paginate(
+            Bucket=bucket, Prefix=f"{OBJECT_PREFIX}{dataset}/"
+        )
+        for item in page.get("Contents", [])
+        if item["Key"] not in named and item["LastModified"] < cutoff
+    ]
+
+    if held is None:
+        for key in stale:
+            logger.info(f"Dry run: would delete {key}.")
+        logger.info(f"Dry run: would delete {len(stale)} objects.")
+        return stale
+
+    for key in stale:
+        if _etag(client, bucket=bucket, key=MANIFEST_KEY) != manifest_etag:
+            raise RefreshConflictError(
+                f"{MANIFEST_KEY} changed during the prune, so it stopped before "
+                f"deleting {key}. Run the prune again."
+            )
+        if _etag(client, bucket=bucket, key=LOCK_KEY) != held.etag:
+            raise RefreshConflictError(
+                f"Another run took over {LOCK_KEY} during the prune, so it "
+                f"stopped before deleting {key}. Run the prune again."
+            )
+        client.delete_object(Bucket=bucket, Key=key)
+        logger.info(f"Deleted {key}.")
+    logger.info(f"Deleted {len(stale)} objects.")
+    return stale
 
 
 def _backfilled_last_modified(
@@ -435,6 +546,25 @@ def _confirm_object(client: S3Client, *, bucket: str, key: str, size: int) -> No
         )
 
 
+def _renew_object(client: S3Client, *, bucket: str, key: str) -> None:
+    """Copy *key* onto itself so its LastModified is now.
+
+    A prune deletes unnamed objects written more than `PRUNE_MIN_AGE` ago, so
+    an old object a refresh is about to name again must look new. The copy
+    keeps the object's content type, cache control, and user metadata.
+    """
+    head = client.head_object(Bucket=bucket, Key=key)
+    client.copy_object(
+        Bucket=bucket,
+        Key=key,
+        CopySource={"Bucket": bucket, "Key": key},
+        MetadataDirective="REPLACE",
+        ContentType=head.get("ContentType", "application/octet-stream"),
+        CacheControl=head.get("CacheControl", _OBJECT_CACHE_CONTROL),
+        Metadata=head.get("Metadata", {}),
+    )
+
+
 def _stored_size(client: S3Client, *, bucket: str, key: str) -> int | None:
     """The size of *key* in *bucket*, or None when the bucket does not hold it."""
     try:
@@ -469,20 +599,15 @@ def _read_manifest(
     return parse_manifest(response["Body"].read()), response["ETag"]
 
 
-def _prune(client: S3Client, *, bucket: str, dataset: str, keep: set[str]) -> None:
-    """Delete *dataset*'s objects outside *keep* that are old enough to be stale."""
-    prefix = f"{OBJECT_PREFIX}{dataset}/"
-    cutoff = _now() - PRUNE_MIN_AGE
-    paginator = client.get_paginator("list_objects_v2")
-    stale = [
-        item["Key"]
-        for page in paginator.paginate(Bucket=bucket, Prefix=prefix)
-        for item in page.get("Contents", [])
-        if item["Key"] not in keep and item["LastModified"] < cutoff
-    ]
-    for key in stale:
-        client.delete_object(Bucket=bucket, Key=key)
-        logger.info(f"{dataset}: deleted {key}.")
+def _etag(client: S3Client, *, bucket: str, key: str) -> str | None:
+    """The ETag of *key* in *bucket*, or None when the bucket does not hold it."""
+    try:
+        head = client.head_object(Bucket=bucket, Key=key)
+    except client.exceptions.ClientError as e:
+        if e.response.get("ResponseMetadata", {}).get("HTTPStatusCode") == 404:
+            return None
+        raise
+    return head["ETag"]
 
 
 def _acquire_lease(client: S3Client, *, bucket: str) -> _Held:
@@ -626,7 +751,7 @@ def _require_env(name: str) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Run the refresher and return the process exit code."""
+    """Run a refresh or a prune and return the process exit code."""
     parser = argparse.ArgumentParser(
         description="Refresh the R2 mirror of OECD bulk files."
     )
@@ -636,10 +761,18 @@ def main(argv: list[str] | None = None) -> int:
         help="Log what would change and write nothing to the bucket.",
     )
     parser.add_argument(
+        "--prune",
+        action="store_true",
+        help=(
+            "Delete objects the live manifest does not name and that are older "
+            "than seven days, in place of a refresh."
+        ),
+    )
+    parser.add_argument(
         "--dataset",
         action="append",
         choices=sorted(BULK_DATASETS),
-        help="Refresh only this dataset. Repeat for more. Default: all.",
+        help="Refresh or prune only this dataset. Repeat for more. Default: all.",
     )
     args = parser.parse_args(argv)
 
@@ -649,8 +782,9 @@ def main(argv: list[str] | None = None) -> int:
     # The refresher reads OECD itself, bypassing its own mirror.
     os.environ[MIRROR_ENV_VAR] = "off"
 
+    run = prune_mirror if args.prune else refresh_mirror
     try:
-        failed = refresh_mirror(
+        result = run(
             _client_from_env(),
             bucket=os.environ.get("R2_BUCKET") or DEFAULT_BUCKET,
             datasets=args.dataset or list(BULK_DATASETS),
@@ -659,8 +793,8 @@ def main(argv: list[str] | None = None) -> int:
     except RefreshConflictError as e:
         logger.error(str(e))
         return 1
-    if failed:
-        logger.error(f"Failed datasets: {', '.join(failed)}.")
+    if not args.prune and result:
+        logger.error(f"Failed datasets: {', '.join(result)}.")
         return 1
     return 0
 

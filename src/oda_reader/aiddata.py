@@ -1,8 +1,10 @@
+import re
 from pathlib import Path
 
 import pandas as pd
 
 from oda_reader._cache import cache_info
+from oda_reader.common import _is_url_path
 from oda_reader.download.download_tools import (
     bulk_download_aiddata,
 )
@@ -50,6 +52,34 @@ def filter_years(
     return df.reset_index(drop=True)
 
 
+_INTACT_URL_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]+://")
+
+
+def _check_save_path(save_to_path: Path | str | None) -> None:
+    """Raise ValueError before any download if *save_to_path* cannot be written.
+
+    An intact URL string (``scheme://...``) passes to pandas. A ``Path`` collapses
+    ``//`` to ``/``, which pandas does not read as a URL, so a collapsed form
+    is rejected. A local path needs a parent directory and must not be a directory.
+    """
+    if not save_to_path:
+        return
+    if _is_url_path(save_to_path):
+        if isinstance(save_to_path, str) and _INTACT_URL_RE.match(save_to_path):
+            return
+        raise ValueError(
+            "save_to_path looks like a URL that lost its '//'; pass the URL as a "
+            f"str: {str(save_to_path)!r}."
+        )
+    local = Path(save_to_path).expanduser()
+    if local.is_dir():
+        raise ValueError(f"save_to_path is a directory: {str(save_to_path)!r}.")
+    if not local.parent.is_dir():
+        raise ValueError(
+            f"The directory of save_to_path does not exist: {str(save_to_path)!r}."
+        )
+
+
 @cache_info
 def download_aiddata(
     save_to_path: Path | str | None = None,
@@ -61,14 +91,23 @@ def download_aiddata(
     Download the AidData from the website.
 
     Args:
-        save_to_path (Path | str): Path to save the raw data to.
+        save_to_path (Path | str): Parquet file to save the data to, local or a URL
+            that pandas can write (such as ``gs://bucket/x.parquet``). The parent
+            directory of a local path must exist.
         start_year (int): The start year of the data to return. This will filter based on commitment year. Optional
         end_year (int): The end year of the data to return. This will filter base on commitment year. Optional
         pre_process (bool): Whether to preprocess the data. Defaults to True.
     Returns:
         pd.DataFrame: The adiData data.
 
+    Raises:
+        ValueError: If `save_to_path` is a URL that a `Path` or a single-slash string
+            has collapsed (such as ``s3:/bucket/x``), a directory, or a local path
+            whose parent is not a directory.
+
     """
+
+    _check_save_path(save_to_path)
 
     # Get data
     df = bulk_download_aiddata()

@@ -10,6 +10,7 @@ module, and the S3 client is an in-memory bucket.
 import dataclasses
 import hashlib
 import io
+import json
 import logging
 import os
 import zipfile
@@ -72,8 +73,11 @@ class FakeS3:
         self.ops: list[tuple[str, str]] = []
         # Uploads under this key prefix lose their last byte in storage.
         self.truncate: str | None = None
-        # Runs after each upload, standing in for another process mid-run.
+        # Run after each upload or manifest write, standing in for another
+        # process mid-run.
         self.on_upload: Callable[[], None] | None = None
+        self.on_manifest: Callable[[], None] | None = None
+        self.on_delete: Callable[[], None] | None = None
 
     def etag(self, key: str) -> str:
         return f'"{hashlib.sha256(self.objects[key]).hexdigest()[:32]}"'
@@ -111,7 +115,11 @@ class FakeS3:
         self.meta[Key] = {"ContentType": ContentType, "CacheControl": CacheControl}
         self.modified[Key] = _T0
         self.ops.append(("put", Key))
-        return {"ETag": self.etag(Key)}
+        etag = self.etag(Key)
+        if Key == MANIFEST_KEY and self.on_manifest is not None:
+            hook, self.on_manifest = self.on_manifest, None
+            hook()
+        return {"ETag": etag}
 
     def upload_file(self, Filename, Bucket, Key, ExtraArgs):
         assert Bucket == _BUCKET
@@ -129,12 +137,31 @@ class FakeS3:
         assert Bucket == _BUCKET
         if Key not in self.objects:
             raise _ClientError("404", 404)
-        return {"ContentLength": len(self.objects[Key])}
+        return {
+            "ContentLength": len(self.objects[Key]),
+            "ETag": self.etag(Key),
+            **self.meta.get(Key, {}),
+        }
+
+    def copy_object(
+        self, *, Bucket, Key, CopySource, MetadataDirective, ContentType, **extra
+    ):
+        """Copy an object onto itself, as R2 does to rewrite its metadata."""
+        assert Bucket == _BUCKET
+        assert CopySource == {"Bucket": Bucket, "Key": Key}
+        assert MetadataDirective == "REPLACE"
+        if Key not in self.objects:
+            raise _ClientError("NoSuchKey", 404)
+        self.meta[Key] = {"ContentType": ContentType, **extra}
+        self.modified[Key] = _T0
+        self.ops.append(("copy", Key))
 
     def delete_object(self, *, Bucket, Key):
         assert Bucket == _BUCKET
         del self.objects[Key]
         self.ops.append(("delete", Key))
+        if self.on_delete is not None:
+            self.on_delete()
 
     def get_paginator(self, name):
         assert name == "list_objects_v2"
@@ -282,6 +309,17 @@ def _run(s3, *datasets, dry_run=False):
     )
 
 
+def _prune(s3, *datasets, dry_run=False):
+    return refresher.prune_mirror(
+        s3, bucket=_BUCKET, datasets=list(datasets), dry_run=dry_run
+    )
+
+
+def _published_lines(capsys) -> list[dict]:
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    return [line for line in lines if line["event"] == refresher.PUBLISHED_EVENT]
+
+
 def test_new_file_is_uploaded_then_listed_under_its_oecd_url(oecd):
     oecd.files["crs"].last_modified = "Thu, 08 Oct 2026 09:15:00 GMT"
     s3 = FakeS3()
@@ -418,44 +456,156 @@ def test_failed_download_leaves_entry_untouched_and_processes_the_rest(oecd, fau
     assert s3.objects[old.object] == _zip(b"old crs")
 
 
-def test_replacement_prunes_old_objects_beyond_the_previous_one(oecd):
+def _seed_for_prune(s3, oecd):
+    """A bucket whose crs objects span every case a prune decides on."""
+    url = oecd.files["crs"].url
+    named = _entry("crs", _zip(b"crs v3"), token='"crs-3"')
+    old = _entry("crs", _zip(b"crs v1"), token='"crs-1"')
+    # Written six days ago, inside the age a prune keeps.
+    young = _entry("crs", _zip(b"crs v2"), token='"crs-2"')
+    other = _entry("dac1", _zip(b"dac1 v0"), token='"dac1-0"')
+    s3.write_manifest({url: named})
+    for e, body in [
+        (named, _zip(b"crs v3")),
+        (old, _zip(b"crs v1")),
+        (young, _zip(b"crs v2")),
+        (other, _zip(b"dac1 v0")),
+    ]:
+        s3.objects[e.object] = body
+    s3.modified[young.object] = _T0 - timedelta(days=6)
+    return named, old, young, other
+
+
+def test_prune_deletes_only_unnamed_objects_older_than_seven_days(oecd):
+    s3 = FakeS3()
+    named, old, young, other = _seed_for_prune(s3, oecd)
+
+    assert _prune(s3, "crs") == [old.object]
+
+    assert set(s3.objects) == {
+        refresher.LOCK_KEY,
+        MANIFEST_KEY,
+        named.object,
+        young.object,
+        other.object,
+    }
+    assert s3.ops == [_LEASE, ("delete", old.object), _LEASE]
+    assert s3.lease().released
+
+
+def test_prune_dry_run_lists_and_writes_nothing(oecd):
+    s3 = FakeS3()
+    _, old, _, other = _seed_for_prune(s3, oecd)
+    before = dict(s3.objects)
+
+    assert _prune(s3, "crs", "dac1", dry_run=True) == [old.object, other.object]
+
+    assert s3.ops == []
+    assert s3.objects == before
+
+
+@pytest.mark.parametrize("change", ["manifest", "lease"])
+def test_prune_stops_when_the_manifest_or_lease_changes(oecd, change):
+    s3 = FakeS3()
+    _, old, _, other = _seed_for_prune(s3, oecd)
+
+    def hook():
+        if change == "manifest":
+            # A run publishes an entry naming the dac1 object between deletes.
+            s3.write_manifest({oecd.files["dac1"].url: other})
+        else:
+            s3.write_lease(owner="newer")
+
+    s3.on_delete = hook
+
+    with pytest.raises(refresher.RefreshConflictError):
+        _prune(s3, "crs", "dac1")
+
+    assert [op for op in s3.ops if op[0] == "delete"] == [("delete", old.object)]
+    assert other.object in s3.objects
+
+
+def test_prune_without_a_manifest_deletes_nothing(oecd):
+    s3 = FakeS3()
+    old = _entry("crs", _zip(b"crs v1"), token='"crs-1"')
+    s3.objects[old.object] = _zip(b"crs v1")
+
+    assert _prune(s3, "crs") == []
+
+    assert old.object in s3.objects
+
+
+def test_refresh_keeps_replaced_objects(oecd):
     oecd.files["crs"].probe = '"crs-3"'
     s3 = FakeS3()
     url = oecd.files["crs"].url
     previous = _entry("crs", _zip(b"crs v2"), token='"crs-2"')
     older = _entry("crs", _zip(b"crs v1"), token='"crs-1"')
-    # Uploaded an hour before this run, perhaps by a run still in progress.
-    recent = _entry("crs", _zip(b"crs v4"), token='"crs-4"')
-    sibling = _entry("crs-reduced", _zip(b"reduced"), token='"r-1"')
-    s3.write_manifest({url: previous, oecd.files["crs-reduced"].url: sibling})
-    for e, body in [
-        (previous, _zip(b"crs v2")),
-        (older, _zip(b"crs v1")),
-        (recent, _zip(b"crs v4")),
-        (sibling, _zip(b"reduced")),
-    ]:
-        s3.objects[e.object] = body
-    s3.modified[recent.object] = _T0 - timedelta(hours=1)
+    s3.write_manifest({url: previous})
+    s3.objects[previous.object] = _zip(b"crs v2")
+    s3.objects[older.object] = _zip(b"crs v1")
 
     _run(s3, "crs")
 
     current = s3.manifest().files[url]
-    assert set(s3.objects) == {
-        refresher.LOCK_KEY,
-        MANIFEST_KEY,
-        current.object,
-        previous.object,
-        recent.object,
-        sibling.object,
-    }
-    # Objects are pruned only after the manifest naming the new one is written.
-    assert s3.ops == [
-        _LEASE,
-        ("upload", current.object),
-        ("put", MANIFEST_KEY),
-        ("delete", older.object),
-        _LEASE,
-    ]
+    assert s3.ops == [_LEASE, ("upload", current.object), ("put", MANIFEST_KEY), _LEASE]
+    assert {previous.object, older.object} <= set(s3.objects)
+
+
+def test_overlapping_runs_after_a_lease_takeover_keep_every_published_object(oecd):
+    # Run A publishes crs v2, then stalls past its lease's expiry. Run B takes
+    # the lease over and finds OECD back on the bytes of crs v1, whose object
+    # the bucket still holds, so B publishes an entry naming that object.
+    oecd.files["crs"].probe = '"crs-2"'
+    oecd.files["crs"].body = _zip(b"crs v2")
+    s3 = FakeS3()
+    url = oecd.files["crs"].url
+    v1 = _entry("crs", _zip(b"crs v1"), token='"crs-1"')
+    v0 = _entry("crs", _zip(b"crs v0"), token='"crs-0"')
+    s3.write_manifest({url: v0})
+    s3.objects[v0.object] = _zip(b"crs v0")
+    s3.objects[v1.object] = _zip(b"crs v1")
+    results = []
+
+    def run_b():
+        oecd.files["crs"].probe = '"crs-1b"'
+        oecd.files["crs"].body = _zip(b"crs v1")
+        results.append(_run(s3, "crs"))
+
+    s3.on_manifest = run_b
+
+    results.append(_run(s3, "crs"))
+
+    assert results == [[], []]
+    published = s3.manifest().files[url]
+    assert published.object == v1.object
+    assert published.object in s3.objects
+
+
+def test_prune_that_takes_over_a_stalled_refresh_keeps_the_object_it_reuses(oecd):
+    # The refresh downloads crs bytes whose object the bucket has held,
+    # unnamed, for a month. It stalls past its lease's expiry, and a prune
+    # takes the lease over before the refresh publishes.
+    oecd.files["crs"].body = _zip(b"crs v1")
+    s3 = FakeS3()
+    reused = _entry("crs", _zip(b"crs v1"), token='"crs-1"')
+    s3.write_manifest({})
+    s3.objects[reused.object] = _zip(b"crs v1")
+    s3.meta[reused.object] = {"ContentType": "application/zip", "Metadata": {"a": "b"}}
+
+    def prune():
+        s3.on_upload = None
+        s3.write_lease(expires_at=_T0)
+        _prune(s3, "crs")
+
+    s3.on_upload = prune
+
+    with pytest.raises(refresher.RefreshConflictError):
+        _run(s3, "crs", "dac1")
+
+    assert reused.object in s3.objects
+    assert s3.meta[reused.object]["Metadata"] == {"a": "b"}
+    assert s3.manifest().files == {}
 
 
 def test_moved_url_replaces_the_old_entry_and_keeps_its_object(oecd):
@@ -485,6 +635,43 @@ def test_dry_run_writes_and_downloads_nothing(oecd):
     assert s3.objects == before
 
 
+@pytest.mark.parametrize(
+    ("outcome", "published"),
+    [("complete", True), ("dataset failed", False), ("dry run", False)],
+)
+def test_published_line_marks_only_a_complete_publish(oecd, capsys, outcome, published):
+    if outcome == "dataset failed":
+        oecd.files["dac2a"].challenge = True
+    s3 = FakeS3()
+
+    _run(s3, "dac1", "dac2a", dry_run=outcome == "dry run")
+
+    lines = _published_lines(capsys)
+    if not published:
+        assert lines == []
+        return
+    assert lines == [
+        {
+            "severity": "INFO",
+            "message": lines[0]["message"],
+            "event": "oda_mirror_manifest_published",
+            "generated_at": s3.manifest().generated_at.isoformat(),
+            "datasets": ["dac1", "dac2a"],
+            "entries": 2,
+        }
+    ]
+
+
+def test_conflicted_publish_prints_no_published_line(oecd, capsys):
+    s3 = FakeS3()
+    s3.on_upload = lambda: s3.write_manifest({})
+
+    with pytest.raises(refresher.RefreshConflictError):
+        _run(s3, "dac1")
+
+    assert _published_lines(capsys) == []
+
+
 def test_main_turns_mirror_off_and_exits_non_zero_on_failure(oecd, monkeypatch):
     monkeypatch.setenv(MIRROR_ENV_VAR, "https://bulk.example.org/oecd/")
     monkeypatch.setenv("R2_BUCKET", _BUCKET)
@@ -497,6 +684,10 @@ def test_main_turns_mirror_off_and_exits_non_zero_on_failure(oecd, monkeypatch):
     assert os.environ[MIRROR_ENV_VAR] == "off"
     assert list(s3.manifest().files) == [oecd.files["dac2a"].url]
     assert refresher.main(["--dataset", "dac2a"]) == 0
+    stale = "oecd/dac2a/stale.zip"
+    s3.objects[stale] = b"stale"
+    assert refresher.main(["--prune"]) == 0
+    assert stale not in s3.objects
 
 
 def test_entry_waits_for_its_object_in_the_bucket(oecd):
@@ -579,12 +770,10 @@ def test_expired_or_released_lease_is_taken_over(oecd, state):
 
 
 @pytest.mark.parametrize("start", ["manifest", "empty bucket"])
-def test_manifest_changed_during_the_run_aborts_publish_and_prune(oecd, start):
+def test_manifest_changed_during_the_run_aborts_publish(oecd, start):
     oecd.files["crs"].probe = '"crs-3"'
     s3 = FakeS3()
     url = oecd.files["crs"].url
-    older = _entry("crs", _zip(b"crs v1"), token='"crs-1"')
-    s3.objects[older.object] = _zip(b"crs v1")
     if start == "manifest":
         s3.write_manifest({url: _entry("crs", _zip(b"crs v2"), token='"crs-2"')})
     concurrent = {
@@ -597,7 +786,6 @@ def test_manifest_changed_during_the_run_aborts_publish_and_prune(oecd, start):
 
     assert s3.manifest().files == concurrent
     assert ("put", MANIFEST_KEY) not in s3.ops
-    assert older.object in s3.objects
     assert s3.lease().released
 
 
@@ -623,13 +811,16 @@ def test_lease_left_by_a_run_killed_at_the_job_timeout_expires_before_the_laptop
     assert s3.lease().released
 
 
-def test_stale_release_leaves_a_newer_lease_in_place(oecd):
+def test_lost_lease_refuses_publish_and_leaves_the_newer_lease(oecd):
     s3 = FakeS3()
+    s3.write_manifest({})
     # Another run takes the lease over mid-run, as if this run's had expired.
     s3.on_upload = lambda: s3.write_lease(owner="newer")
 
-    assert _run(s3, "dac1") == []
+    with pytest.raises(refresher.RefreshConflictError):
+        _run(s3, "dac1")
 
+    assert s3.manifest().files == {}
     lease = s3.lease()
     assert lease.owner == "newer"
     assert not lease.released

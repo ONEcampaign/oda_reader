@@ -56,7 +56,11 @@ from oda_reader.download.download_tools import (
     _probe_bulk_file,
     _resolve_bulk_file,
 )
-from oda_reader.download.mirror import mirror_base_url, warn_if_mirror_lags
+from oda_reader.download.mirror import (
+    mirror_base_url,
+    served_from_mirror,
+    warn_if_mirror_lags,
+)
 from oda_reader.exceptions import BulkDownloadHTTPError, BulkFileNotCachedError
 from oda_reader.schemas.bulk_columns import (
     DOTSTAT_TABLE_COLUMNS,
@@ -129,9 +133,6 @@ class BulkFileInfo:
         label_release: The readable release id of the annotation label, as
             in `ScannedTable`, or ``None``.
         downloaded: When the file was downloaded or registered (UTC).
-        source: ``"download"`` for a file from OECD, ``"mirror"`` for one
-            from the bulk-file mirror after OECD refused the download, or
-            ``"registered"`` for one put in with `register_bulk_file`.
         size_bytes: The file's size on disk, 0 if it is missing.
         derived_bytes: The disk space used by the Parquet files `scan`
             made from it, counting a hard link to the file as 0.
@@ -143,18 +144,23 @@ class BulkFileInfo:
         path: The cached file.
         published: The file host's Last-Modified date of the bytes held, as
             in `ScannedTable`, or ``None``.
+        source: ``"download"`` for a file from OECD, ``"mirror"`` for one
+            from the bulk-file mirror after OECD refused the download, or
+            ``"registered"`` for one put in with `register_bulk_file`.
+            ``cache_info`` always sets it. The default keeps calls written
+            for oda_reader 1.16.0, which had no such field, working.
     """
 
     dataset: str | None
     release: str | None
     label_release: str | None
     downloaded: datetime
-    source: RecordSource
     size_bytes: int
     derived_bytes: int
     stale: bool
     path: Path
     published: date | None = None
+    source: RecordSource = "download"
 
 
 class TableLease:
@@ -335,9 +341,10 @@ def release(
     Otherwise, and whenever the host sends no token for another reason, the
     cached copy's token is returned, as `scan` reports it. The mirror's
     token is that of the last file it copied, which can be older than
-    OECD's. A warning is logged when the mirror's release id is older than
-    the one in OECD's annotation label. ``ODA_READER_BULK_MIRROR=off`` skips
-    the mirror.
+    OECD's. A warning is logged when the token returned is the mirror's, or
+    the cached copy's when the mirror delivered that copy, and the mirror's
+    release id is older than the one in OECD's annotation label.
+    ``ODA_READER_BULK_MIRROR=off`` skips the mirror.
 
     Args:
         dataset: ``"dac1"``, ``"dac2a"``, ``"dac2b"``, ``"crs"`` or
@@ -380,12 +387,15 @@ def release(
     # `scan` reads the record under the current URL's key, so a copy of a
     # URL OECD has since retired is not this dataset's cached copy here.
     key = _bulk_cache_key(url)
-    if probe.refused and base is not None:
-        m = _mirror_file(url, base=base)
-        if m is not None and _mirror_token_stands_in(manager, key, m):
-            warn_if_mirror_lags(m, label_release_id, url=url)
-            return m.token
+    m = _mirror_file(url, base=base) if probe.refused and base is not None else None
+    if m is not None and _mirror_token_stands_in(manager, key, m):
+        warn_if_mirror_lags(m, label_release_id, url=url)
+        return m.token
     found = manager.find_record(key=key)
+    # A cached copy the mirror delivered lags OECD as the mirror does, and
+    # `scan` warns when it serves one.
+    if m is not None and found is not None and served_from_mirror(found[2], m):
+        warn_if_mirror_lags(m, label_release_id, url=url)
     return _cached_release(manager, found, dataset=dataset, url=url)
 
 

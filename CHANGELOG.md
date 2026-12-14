@@ -10,41 +10,76 @@
   SHA-256 in the mirror's manifest and cached under OECD's URL and release token, so `scan()`,
   `lease()`, `release()` and the bulk readers treat it as OECD's file. A request OECD answers
   never reads the mirror. A cached copy newer than the mirror's and a file put in with
-  `register_bulk_file` stay in place. When the cache holds the mirror's copy and OECD announces a
-  newer file it will not serve, the call serves the cached copy with a warning naming both
-  versions. When the mirror cannot serve the file the call raises OECD's refusal,
+  `register_bulk_file` stay in place. OECD's `Last-Modified` dates for the two copies decide which
+  is newer, and a file cached before 1.16.0, which has no date, is judged by its download time.
+  When the cache holds the mirror's copy and OECD refuses the download, the call checks the cached
+  file's SHA-256, again only after the file's size or modification time changes, and serves it with a warning, keeping its source, expiry and any registration. The
+  warning names both versions when OECD announces a newer file. A cached file that does not match
+  is replaced by a checked download of the mirror's copy. When the mirror cannot serve the file the call raises OECD's refusal,
   `BulkDownloadChallengeError` or `BulkDownloadHTTPError`, with a note saying why. A mirror copy
   usually lags OECD by under a day, but a dataset the refresher cannot refresh keeps its last copy
   until it can, and ODA Reader sets no age limit. The warning logged on each use of a mirror copy
   gives the time the mirror last saw the file on OECD. `ODA_READER_BULK_MIRROR=off` disables the
   mirror, and an `https` base URL points it elsewhere. Any other value raises `ValueError` on an
   online read.
+
 - **`cache_info()` reports where each file came from.** `BulkFileInfo` gains `source`, one of
-  `"download"`, `"mirror"` and `"registered"`.
+  `"download"`, `"mirror"` and `"registered"`. It is the last field and defaults to `"download"`,
+  so a `BulkFileInfo` built with the 1.16.0 arguments still works.
+
 - **`release()` returns the mirror's token when OECD's file server refuses its version
   request** and the cache holds neither a newer copy nor the mirror's own bytes. With nothing
   cached, it no longer raises `BulkFileNotCachedError` when the mirror holds the file. Online,
   a copy cached under a URL OECD has retired no longer stands in for the current file, so
   `release()` raises `BulkFileNotCachedError` where 1.16.0 returned that copy's token.
+
 - **Adds `label_release()`, which returns the release id OECD appends to a bulk dataset's
   annotation label**, such as `v20261006`, with one request for the dataflow annotations and no
   download, or `None` for DAC1, DAC2A and DAC2B, whose labels carry none.
   `ScannedTable.label_release` and `BulkFileInfo.label_release` carry Multisystem's id as well
   as CRS's, and `published` can differ from the date in either.
+
 - **A file from the mirror reports OECD's publish date.** The mirror's manifest records the
   `Last-Modified` header OECD served each file with, and `ScannedTable.published` and
   `BulkFileInfo.published` give its date for a mirror copy, as they do for a download from OECD.
   It is `None` for a copy taken from the mirror before the manifest recorded the header.
+
 - **Warns when the mirror's copy is of an older release than OECD's annotation names.** When OECD
-  refuses the version request and the mirror's copy is served or its token reported, `scan()`,
-  `lease()`, `release()` and the bulk readers compare the mirror's `label_release` with the id in
-  OECD's annotation label. They log a warning when the mirror's id is older, or when either id is
-  not of the form `vYYYYMMDD` or `vYYYYMMDD-N`, and the warning gives the time the mirror last saw
-  OECD serve its copy. DAC1, DAC2A and DAC2B labels carry no id, so they get no warning.
-- `Delivery` is a frozen dataclass and gains `source`, `"download"` or `"mirror"`, and
-  `content_hash`, the `sha256:<hex>` digest of the bytes when the fetcher knows it. Both are
-  keyword-only and default, so `Delivery(token, kind, last_modified)` and 2-tuple fetchers still
-  work. Code that unpacked or indexed a `Delivery` reads its fields by name.
+  refuses the version request and the copy served or reported came from the mirror, now or
+  earlier, `scan()`, `lease()`, `release()` and the bulk readers compare the mirror's
+  `label_release` with the id in OECD's annotation label. They log a warning when the mirror's id
+  is older, or when either id is not of the form `vYYYYMMDD` or `vYYYYMMDD-N`, and the warning
+  gives the time the mirror last saw OECD serve its copy. DAC1, DAC2A and DAC2B labels carry no
+  id, so they get no warning. A copy OECD delivered gets no warning, even when it is the file the
+  mirror holds.
+
+- **`label_release` names the bytes delivered.** A copy from the mirror takes the id the manifest
+  records for it, or the annotation's id when OECD's version request announced the mirror's token.
+  A copy from OECD takes the annotation's id only when the version request announced its token.
+
+- `Delivery` is a frozen dataclass and gains `source`, `"download"` or `"mirror"`,
+  `content_hash`, the `sha256:<hex>` digest of the bytes when the fetcher knows it, and `release`,
+  the readable release id of the bytes when the fetcher knows it. A fetch records `release` as the
+  record's release. All three are keyword-only and default, so
+  `Delivery(token, kind, last_modified)` and 2-tuple fetchers still work. Code that unpacked or
+  indexed a `Delivery` reads its fields by name.
+
+- **`refresh=True` on `scan()`, `lease()`, `release()` and `label_release()` also bypasses the
+  cached latest dataflow version.** A refreshed call resolves the version the OECD publishes at
+  the time of the call, with no need for `clear_version_cache()` first. Calls without `refresh`
+  keep using the cache.
+
+- **A `save_to_path` that is a URL such as `gs://bucket/x` raises `ValueError` before any
+  download.** The bulk download functions and `download_crdf_file` used to read it as a relative
+  path and write a local `gs:` directory.
+
+- **`download_aiddata` checks `save_to_path` before downloading.** It raises `ValueError` for an
+  existing directory, a local path whose parent is not a directory, and a URL that `Path` collapsed
+  to one slash, such as `gs:/bucket/x.parquet`. An intact URL such as `gs://bucket/x.parquet` still
+  reaches `DataFrame.to_parquet`, which writes it through fsspec.
+
+- **`bulk_download_aiddata` saves the file with a `.parquet` suffix.** It wrote Parquet bytes to a
+  file named `.xlsx`.
 
 ## 1.16.0 (2026-10-29)
 

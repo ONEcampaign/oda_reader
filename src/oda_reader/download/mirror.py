@@ -20,6 +20,7 @@ import typing
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
@@ -212,7 +213,7 @@ def parse_manifest(text: str | bytes) -> MirrorManifest:
     """
     try:
         data = json.loads(text)
-    except ValueError as e:
+    except (ValueError, RecursionError) as e:
         raise MirrorManifestError(f"Manifest is not valid JSON: {e}") from e
     if not isinstance(data, dict):
         raise MirrorManifestError("Manifest is not a JSON object.")
@@ -340,7 +341,13 @@ def _parse_timestamp(data: dict, name: str, *, where: str) -> datetime:
         raise MirrorManifestError(
             f"Manifest {where} has {name} {raw!r} with no offset."
         )
-    return value.astimezone(UTC)
+    try:
+        return value.astimezone(UTC)
+    except OverflowError as e:
+        # An offset that carries the time past year 1 or year 9999.
+        raise MirrorManifestError(
+            f"Manifest {where} has out-of-range {name} {raw!r}."
+        ) from e
 
 
 def _format_timestamp(value: datetime) -> str:
@@ -422,21 +429,31 @@ def mirror_may_replace(
 
     The mirror may replace the cache when there is no cached record, when
     OECD's announced version is the mirror's token, or when the cached
-    record already holds the mirror's token. A record whose content hash
-    equals the mirror's SHA-256 holds the same bytes, so the rule also holds
-    and the caller skips the download. Otherwise a file put in with
-    ``register_bulk_file`` stays, since a registered copy is replaced only by
-    a download of the version OECD announces. Any other record may be
-    replaced when it was downloaded before the refresher last saw OECD serve
-    *m*'s token (``m.checked_at``), since that copy is no newer than the
-    mirror's.
+    record claims the mirror's copy (`holds_mirror_copy`). On that claim the
+    caller checks the cached bytes before keeping them. Otherwise a file put
+    in with ``register_bulk_file`` stays, since a registered copy is replaced
+    only by a download of the version OECD announces.
 
-    The last comparison sets this machine's clock against the refresher's.
-    A local clock that runs ahead keeps the cached copy until a later
-    refresh. A clock that runs behind by more than the gap between a refresh
-    and an OECD republish can replace a newer cached copy with the mirror's
-    older one. OECD republishes weeks apart and the refresher runs daily, so
-    that needs a clock days slow.
+    Any other record is set against *m* by OECD's dates, so the time this
+    machine downloaded or kept its copy plays no part while OECD's dates are
+    known. The record's ``last_modified`` is the Last-Modified header OECD
+    served its bytes with, and *m*'s is the header OECD served the mirror's
+    bytes with:
+
+    - With both dates, the mirror's copy replaces a cached copy OECD last
+      modified earlier. Equal dates keep the cached copy.
+    - With a manifest entry that lacks the date, the mirror's copy replaces
+      a cached copy OECD last modified before the refresher last saw OECD
+      serve *m* (``m.checked_at``), since a copy OECD modified before then
+      is no newer than *m*.
+    - With a record that lacks the date (a file cached before oda_reader
+      1.16.0, or a mirror copy taken before the manifest recorded the
+      date), its download time stands in for it, since the bytes cannot
+      postdate their download, and is set against ``m.checked_at``.
+
+    An unreadable date counts as missing. Only the last case reads this
+    machine's clock, so a clock that runs ahead keeps such a copy until a
+    later refresh.
 
     Args:
         record: The cache record for the file's URL, or None.
@@ -451,8 +468,26 @@ def mirror_may_replace(
         return True
     if record.get("source") == "registered":
         return False
-    downloaded_at = datetime.strptime(record["downloaded_at"], ISO_FORMAT)
-    return downloaded_at < m.checked_at
+    cached = _http_date(record.get("last_modified"))
+    mirrored = _http_date(m.last_modified)
+    if cached is not None and mirrored is not None:
+        return cached < mirrored
+    if cached is None:
+        cached = datetime.strptime(record["downloaded_at"], ISO_FORMAT)
+    return cached < m.checked_at
+
+
+def _http_date(header: str | None) -> datetime | None:
+    """The UTC time of a Last-Modified *header*, or None if missing or unreadable."""
+    if not header:
+        return None
+    try:
+        value = parsedate_to_datetime(header)
+    except (TypeError, ValueError):
+        return None
+    # RFC 5322 reads a `-0000` zone as unknown and returns a naive time.
+    # HTTP dates are GMT.
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value
 
 
 def holds_mirror_copy(record: dict, m: MirrorFile) -> bool:
@@ -471,14 +506,25 @@ def holds_mirror_copy(record: dict, m: MirrorFile) -> bool:
     )
 
 
+def served_from_mirror(record: dict, m: MirrorFile) -> bool:
+    """Return whether the cached *record*'s payload is *m*, delivered by the mirror.
+
+    A copy OECD or the user delivered can hold the same bytes, but only one
+    the mirror delivered can lag OECD, so only that one is checked with
+    `warn_if_mirror_lags`.
+    """
+    return record.get("source") == "mirror" and holds_mirror_copy(record, m)
+
+
 def mirror_token_stands(record: dict | None, m: MirrorFile) -> bool:
     """Return whether *m*'s token stands as the file's version after a challenged probe.
 
     With OECD's version probe challenged, the mirror's token is the best
     available version for the file unless the cache already holds a copy
-    that `mirror_may_replace` keeps, or holds the mirror's own bytes under
-    another token. In those two cases the cached copy's own token stands,
-    so ``scan`` and ``release`` report the same token for the same file.
+    that `mirror_may_replace` keeps, by the same dates, or holds the
+    mirror's own bytes under another token. In those two cases the cached
+    copy's own token stands, so ``scan`` and ``release`` report the same
+    token for the same file.
     """
     return record is None or (
         not holds_mirror_copy(record, m) and mirror_may_replace(record, m, None)

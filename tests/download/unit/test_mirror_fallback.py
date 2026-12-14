@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import logging
+import os
 from datetime import UTC, datetime, timedelta
 
 import pandas as pd
@@ -64,7 +65,8 @@ class FakeNet:
 
     OECD refuses every request with `refusal`, a Cloudflare challenge by
     default, unless `oecd_token` is set, in which case it serves `oecd_body`
-    under that token. `probe_failure`, when set, is
+    under that token, with `oecd_last_modified` as its Last-Modified header
+    when set. `probe_failure`, when set, is
     the HTTP status or exception OECD answers the ranged version probe with
     instead. The mirror serves `manifest` and the bodies in `objects`, keyed
     by URL; anything else is a 404.
@@ -79,6 +81,7 @@ class FakeNet:
         )
         self.probe_failure: int | Exception | None = None
         self.oecd_body = _OLD
+        self.oecd_last_modified: str | None = None
         self.manifest: dict | None = None
         self.objects: dict[str, bytes] = {}
         session = mocker.Mock()
@@ -105,6 +108,7 @@ class FakeNet:
         token: str = _MIRROR_TOKEN,
         checked_at: datetime | None = None,
         served: bytes | None = None,
+        last_modified: str | None = None,
     ) -> str:
         """List *body* in the manifest; serve *served* (default *body*) for it."""
         sha = hashlib.sha256(body).hexdigest()
@@ -122,6 +126,7 @@ class FakeNet:
                     "size": len(body),
                     "sha256": sha,
                     "checked_at": checked_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "last_modified": last_modified,
                 }
             },
         }
@@ -140,7 +145,10 @@ class FakeNet:
             if self.oecd_token is None:
                 status, headers = self.refusal
                 return _Response(status, b"<html>", headers)
-            return _Response(200, self.oecd_body, {"ETag": self.oecd_token})
+            headers = {"ETag": self.oecd_token}
+            if self.oecd_last_modified is not None:
+                headers["Last-Modified"] = self.oecd_last_modified
+            return _Response(200, self.oecd_body, headers)
         if url == f"{_BASE}manifest.json" and self.manifest is not None:
             return _Response(200, json.dumps(self.manifest).encode())
         if url in self.objects:
@@ -156,7 +164,11 @@ def net(mocker, monkeypatch):
 
 
 def _ensure(
-    version: str | None, *, refused: bool = False, release: str | None = "v20261007"
+    version: str | None,
+    *,
+    refused: bool = False,
+    release: str | None = "v20261007",
+    refresh: bool = False,
 ):
     """Serve the CRS file as `scan` does, with the annotation's label *release*."""
     return _ensure_cached_bulk_file(
@@ -166,6 +178,7 @@ def _ensure(
         label=CRS_BULK_LABEL,
         manager=bulk_cache_manager(),
         release=release,
+        refresh=refresh,
     )
 
 
@@ -389,6 +402,24 @@ class TestChallengedProbe:
         assert net.object_requests() == []
         assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
 
+    def test_oecd_bytes_under_the_mirrors_token_take_no_mirror_label(self, net, caplog):
+        """OECD refused the probe but served the file the mirror holds."""
+        net.publish()  # label release v20261006
+        net.oecd_token = _MIRROR_TOKEN
+        net.oecd_body = _NEW
+
+        with caplog.at_level(logging.WARNING, logger="oda_reader.download.mirror"):
+            _path, record = _ensure(None, refused=True, release="v20261007")
+            _path, record = _ensure(None, refused=True, release="v20261007")
+
+        assert (record["version"], record["source"]) == (_MIRROR_TOKEN, "download")
+        # No probe confirmed the annotation for these bytes.
+        assert record["release"] is None
+        assert net.object_requests() == []
+        assert [
+            r for r in caplog.records if r.name == "oda_reader.download.mirror"
+        ] == []
+
     def test_registered_copy_older_than_the_mirror_check_is_kept(self, net, tmp_path):
         """A registered file is replaced only by the version OECD announces."""
         path = tmp_path / "CRS.parquet"
@@ -535,9 +566,49 @@ def test_lagging_mirror_holding_the_cached_copy_serves_it(net, caplog, cached_by
 
     assert path.read_bytes() == _OLD
     assert record["version"] == _MIRROR_TOKEN
+    # The mirror's bytes carry the manifest's label. OECD's carry the label
+    # its probe confirmed when they were downloaded.
+    assert record["release"] == ("v20261006" if cached_by == "mirror" else "v20261007")
     assert net.object_requests() == []
     [warning] = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert '"oecd-3"' in warning.getMessage()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("cached_by", ["oecd", "mirror", "other token"])
+def test_kept_mirror_copy_is_hashed_once_until_the_file_changes(net, mocker, cached_by):
+    """OECD announces a newer file and refuses it; the cache holds the mirror's bytes.
+
+    Each read keeps the cached copy. Only the first read, and the first after
+    the file's modification time changes, hashes it.
+    """
+    net.publish(_OLD)
+    if cached_by == "oecd":
+        _cache_from_oecd(net, _MIRROR_TOKEN, days_ago=2)
+    elif cached_by == "mirror":
+        _ensure('"oecd-3"')  # empty cache: the mirror's copy is downloaded
+        net.requested.clear()
+    else:
+        _cache_from_oecd(net, '"oecd-1"', days_ago=2)
+    hashed = mocker.patch.object(
+        download_tools, "file_sha256", wraps=download_tools.file_sha256
+    )
+
+    def hashes_per_read() -> int:
+        hashed.reset_mock()
+        path, _record = _ensure('"oecd-3"')
+        assert path.read_bytes() == _OLD
+        return hashed.call_count
+
+    assert [hashes_per_read(), hashes_per_read()] == [1, 0]
+
+    [record] = bulk_cache_manager().list_records()
+    cached = bulk_cache_manager().base_dir / record["filename"]
+    stat = cached.stat()
+    os.utime(cached, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+
+    assert [hashes_per_read(), hashes_per_read()] == [1, 0]
+    assert net.object_requests() == []
 
 
 @pytest.mark.unit
@@ -560,6 +631,87 @@ def test_bulk_reader_warns_when_the_mirror_lags_the_annotation(
     pd.testing.assert_frame_equal(result, pd.read_parquet(io.BytesIO(_NEW)))
     lag_warnings = [r for r in caplog.records if r.name == "oda_reader.download.mirror"]
     assert len(lag_warnings) == warns
+
+
+@pytest.mark.unit
+class TestUpstreamDates:
+    """OECD's Last-Modified dates decide between a cached copy and the mirror's."""
+
+    def test_older_copy_downloaded_after_the_check_gives_way(self, net):
+        net.oecd_last_modified = "Mon, 05 Oct 2026 08:00:00 GMT"
+        _cache_from_oecd(net, '"oecd-1"', days_ago=0)
+        net.publish(
+            checked_at=datetime.now(UTC) - timedelta(days=1),
+            last_modified="Thu, 08 Oct 2026 09:15:00 GMT",
+        )
+
+        path, record = _ensure('"oecd-4"', refresh=True)
+
+        assert path.read_bytes() == _NEW
+        assert (record["version"], record["source"]) == (_MIRROR_TOKEN, "mirror")
+
+    def test_newer_copy_downloaded_before_the_check_stays(self, net):
+        net.oecd_last_modified = "Fri, 09 Oct 2026 08:00:00 GMT"
+        _cache_from_oecd(net, '"oecd-3"', days_ago=2)
+        net.publish(
+            checked_at=datetime.now(UTC) - timedelta(days=1),
+            last_modified="Thu, 08 Oct 2026 09:15:00 GMT",
+        )
+
+        with pytest.raises(BulkDownloadChallengeError) as exc_info:
+            _ensure('"oecd-4"', refresh=True)
+
+        assert "may be older" in "\n".join(exc_info.value.__notes__)
+        assert net.object_requests() == []
+
+
+@pytest.mark.unit
+class TestKeptCopy:
+    """A forced refresh OECD refuses keeps a cached copy only for the mirror's bytes."""
+
+    @pytest.mark.parametrize("source", ["mirror", "registered"])
+    def test_damaged_copy_is_replaced_by_the_mirrors(self, net, tmp_path, source):
+        net.publish()
+        if source == "mirror":
+            _ensure(None, refused=True)
+        else:
+            path = tmp_path / "CRS.parquet"
+            path.write_bytes(_NEW)
+            register_bulk_file(path, url=_OECD_URL, version=_MIRROR_TOKEN)
+        [record] = bulk_cache_manager().list_records()
+        cached = bulk_cache_manager().base_dir / record["filename"]
+        # A flipped byte in the first data page passes the payload check.
+        damaged = bytearray(_NEW)
+        damaged[8] ^= 1
+        cached.write_bytes(damaged)
+        net.requested.clear()
+
+        for _ in range(2):
+            path, record = _ensure(None, refused=True, refresh=True)
+            assert path.read_bytes() == _NEW
+
+        assert (record["version"], record["source"]) == (_MIRROR_TOKEN, "mirror")
+        assert len(net.object_requests()) == 1
+
+    @pytest.mark.parametrize("announced", [None, _MIRROR_TOKEN])
+    def test_registered_copy_of_the_mirror_bytes_stays_registered(
+        self, net, tmp_path, announced
+    ):
+        path = tmp_path / "CRS.parquet"
+        path.write_bytes(_NEW)
+        register_bulk_file(path, url=_OECD_URL, version=None)
+        net.publish(checked_at=datetime.now(UTC) - timedelta(days=1))
+        net.requested.clear()
+
+        path, record = _ensure(announced, refused=announced is None, refresh=True)
+
+        assert path.read_bytes() == _NEW
+        assert (record["source"], record["ttl_days"]) == ("registered", None)
+        # OECD announced the mirror's token, which the kept copy now carries,
+        # so the annotation's release names it.
+        assert record["version"] == announced
+        assert record.get("release") == (None if announced is None else "v20261007")
+        assert net.object_requests() == []
 
 
 @pytest.mark.unit

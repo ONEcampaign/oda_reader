@@ -432,7 +432,7 @@ Online, `release()` reads the token of the file OECD publishes now and downloads
 `scan()` and `release()` take the same keyword arguments:
 
 - `offline=True` makes no network request and uses the cached or registered copy, whatever its age. A cold cache raises `BulkFileNotCachedError`.
-- `refresh=True` downloads the bulk file again and bypasses the cached dataflow annotations. It cannot be combined with `offline=True`.
+- `refresh=True` downloads the bulk file again and bypasses the cached dataflow annotations and the cached latest dataflow version, so it reads the version the OECD publishes at the time of the call. It cannot be combined with `offline=True`.
 - `cache_dir=` reads and writes the bulk file and its conversion under another cache root for this call only, leaving the process-wide root unchanged. The dataflow annotations are still looked up through the process-wide HTTP cache.
 
 `oda_reader.cache_info()` lists the cached bulk files as `BulkFileInfo` records: `dataset`, `release`, `label_release`, `downloaded`, `source`, `size_bytes`, `derived_bytes`, `stale`, `path` and `published`. `source` is `"download"` for a file from OECD, `"mirror"` for one from the [bulk-file mirror](#bulk-file-mirror) after OECD refused the download, or `"registered"` for one put in with `register_bulk_file`. `derived_bytes` is the disk space of the Parquet files `scan()` made from the bulk file. A CRS hard link counts as 0.
@@ -557,8 +557,11 @@ The mirror's refresher runs once a day, so a copy usually lags OECD by under a d
 published since the last run is not there yet. A dataset the refresher cannot refresh keeps its last
 copy until a run succeeds, and ODA Reader sets no age limit on a mirror copy, so the time in the
 warning is the way to see how old a copy is. When the cache already holds the mirror's copy and OECD
-announces a newer file but refuses the download, ODA Reader serves the cached copy and logs a
-warning that names both versions. A cached copy newer than the mirror's, or a file put in with
+refuses the download, ODA Reader checks the cached file against the size and SHA-256 in the manifest.
+A file that matches is served without a download, with a warning, and keeps its source, its expiry
+and any registration. The warning names both versions when OECD announces a newer file. A file that
+does not match, such as a damaged one, is replaced by a checked download of the mirror's copy. A
+cached copy newer than the mirror's, or a file put in with
 `register_bulk_file`, stays in place, and the refetch raises OECD's refusal
 (`BulkDownloadChallengeError` for a challenge, `BulkDownloadHTTPError` for a 403 or a 429) with a
 note saying why the mirror was not used. The same happens when the mirror is unreachable, lacks the
@@ -567,8 +570,21 @@ version request, ODA Reader reads the mirror's manifest, which downloads nothing
 token stands in for OECD's. `release()` returns that token when the cache holds no newer copy, so it
 can name a release older than OECD's. When the annotation label carries a release id, as CRS and
 Multisystem labels do, `scan()`, `lease()`, `release()` and the bulk readers compare it with the id
-the mirror recorded for its copy whenever they serve or report the mirror's copy. They log a warning
-when the mirror's id is older, or when either id is not of the form `vYYYYMMDD` or `vYYYYMMDD-N`.
+the mirror recorded for its copy whenever they serve or report a copy the mirror delivered. They log
+a warning when the mirror's id is older, or when either id is not of the form `vYYYYMMDD` or
+`vYYYYMMDD-N`. A copy from the mirror has that id as its `label_release`, unless OECD's version
+request announced the mirror's token, in which case it has the annotation's id. A copy OECD delivered
+after refusing the version request has no `label_release`, since no request confirmed which file it
+is.
+
+ODA Reader decides which copy is newer by the `Last-Modified` dates OECD served each copy with.
+The cache records that date for every download, and the manifest records it for every mirror copy.
+The mirror's copy replaces a cached copy OECD last modified earlier, and equal dates keep the cached
+copy. When the manifest has no date for its copy, the cached copy's date is set against the time the
+mirror last saw OECD serve its copy, since a copy OECD modified before then is no newer than the
+one it was serving. A file cached before ODA
+Reader 1.16.0, or taken from the mirror before the manifest recorded the date, has no date, so its
+download time stands in, as the bytes cannot postdate their download. A file put in with `register_bulk_file` stays whatever its date.
 
 Set `ODA_READER_BULK_MIRROR` to change the mirror:
 

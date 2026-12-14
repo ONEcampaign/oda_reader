@@ -38,6 +38,7 @@ from oda_reader.common import (
     API_RATE_LIMITER,
     _get_response_content,
     _get_response_text,
+    _reject_url_save_path,
     api_response_to_df,
 )
 from oda_reader.download.mirror import (
@@ -53,6 +54,7 @@ from oda_reader.download.mirror import (
     mirror_token_stands,
     mirror_url_validator,
     object_url,
+    served_from_mirror,
     verify_mirror_copy,
     warn_if_mirror_lags,
 )
@@ -571,6 +573,7 @@ def _save_or_return_parquet_files_from_content(
         list[pd.DataFrame] | Iterator[pd.DataFrame] | None
     """
 
+    _reject_url_save_path(save_to_path, name="save_to_path")
     save_to_path = Path(save_to_path).expanduser().resolve() if save_to_path else None
 
     with _open_zip(response_content=response_content) as z:
@@ -716,6 +719,7 @@ def _save_or_return_bare_parquet(
     """
     dest_name = Path(urlsplit(url).path).name or f"{parquet_path.name}.parquet"
 
+    _reject_url_save_path(save_to_path, name="save_to_path")
     if save_to_path:
         dest_dir = Path(save_to_path).expanduser().resolve()
         dest_dir.mkdir(parents=True, exist_ok=True)
@@ -763,6 +767,7 @@ def _save_or_return_excel_files_from_content(
     Returns:
         pd.DataFrame | None: The extracted DataFrame if not saving, else None.
     """
+    _reject_url_save_path(save_to_path, name="save_to_path")
     save_to_path = Path(save_to_path).expanduser().resolve() if save_to_path else None
 
     with zipfile.ZipFile(io.BytesIO(response_content)) as z:
@@ -785,7 +790,7 @@ def _save_or_return_excel_files_from_content(
 
         if save_to_path:
             save_to_path.mkdir(parents=True, exist_ok=True)
-            output_file = save_to_path / Path(excel_file).name
+            output_file = save_to_path / Path(excel_file).with_suffix(".parquet").name
             logger.info(f"Saving {excel_file} as parquet to {output_file}")
             df = df.astype(
                 {
@@ -1514,6 +1519,8 @@ def bulk_download_parquet(
         the error is raised at once, with no re-resolution. Other HTTP errors
         are also raised at once.
     """
+    _reject_url_save_path(save_to_path, name="save_to_path")
+
     if is_txt is not None:
         warnings.warn(
             "The 'is_txt' parameter is deprecated and will be removed in a future "
@@ -1694,11 +1701,9 @@ def _ensure_cached_bulk_file(
     - When OECD refused the version *probe*, the mirror's token for *url*
       becomes the version the cache is checked against, if
       `mirror_token_stands` for the cached record. An older cached copy is
-      then downloaded again. A *release* passed in is replaced by the
-      manifest's label release, which is recorded only for bytes carrying
-      the mirror's token. When the copy served is the mirror's, a warning
-      is logged if its release is older than the annotation's
-      (`warn_if_mirror_lags`).
+      then downloaded again. When the copy served came from the mirror
+      (`served_from_mirror`), a warning is logged if its release is older
+      than the annotation's (`warn_if_mirror_lags`).
     - When OECD refuses the download, `_fetch_bulk_file` decides whether the
       mirror's copy may replace the cached one.
 
@@ -1716,9 +1721,10 @@ def _ensure_cached_bulk_file(
         flow_url: The dataflow URL *url* was resolved from.
         label: The annotation label *url* was resolved from.
         manager: The bulk cache to use.
-        release: The annotation label's readable release id, to record with
-            the payload. When None, *probe*'s ``label_release`` is still
-            used for the lag warning.
+        release: The annotation label's readable release id. The record
+            takes the release of the bytes delivered, as `_fetch_bulk_file`
+            names it. When None, no release is recorded, and *probe*'s
+            ``label_release`` is still used for the lag warning.
         refresh: If True, download even when a current copy is cached.
 
     Returns:
@@ -1749,33 +1755,35 @@ def _ensure_cached_bulk_file(
     stands_in = m is not None and _mirror_token_stands_in(manager, key, m)
     if m is not None and stands_in:
         version = m.token
-        # The manifest's label names the mirror's copy, and is recorded only
-        # for bytes carrying the mirror's token. A caller that records no
-        # label for this dataset gets none from the mirror.
-        if release is not None:
-            release = m.label_release
 
     entry = CacheEntry(
         key=key,
         filename=f"{key}{extension}",
         fetcher=lambda path: _fetch_bulk_file(
-            url, path, base=base, announced=announced, cache=(manager, key)
+            url,
+            path,
+            base=base,
+            announced=announced,
+            cache=(manager, key),
+            release=release,
         ),
         version=version,
         version_source="mirror" if stands_in else "host",
         url=url,
         flow_url=flow_url,
         label=label,
-        release=release,
+        # The annotation's release names only the token OECD's probe
+        # announced, so a cache hit on the mirror's token records none.
+        release=None if stands_in else release,
     )
     try:
         path, record = manager.ensure_record(entry, refresh=refresh)
     except BulkDownloadChallengeError as e:
         _complete_challenge_error(e, flow_url, label, announced)
         raise
-    # Only a read that serves the mirror's copy can lag OECD. Bytes OECD
-    # delivered despite its refused probe are its own.
-    if m is not None and holds_mirror_copy(record, m):
+    # Only bytes the mirror delivered can lag OECD. Bytes OECD delivered
+    # despite its refused probe are its own, whatever their token.
+    if m is not None and served_from_mirror(record, m):
         warn_if_mirror_lags(m, annotation_release, url=url)
     return path, record
 
@@ -1801,6 +1809,7 @@ def _fetch_bulk_file(
     base: str | None,
     announced: str | None = None,
     cache: tuple[CacheManager, str] | None = None,
+    release: str | None = None,
 ) -> Delivery | Kept | None:
     """Stream bulk file *url* into *path*, from the mirror if OECD refuses it.
 
@@ -1809,14 +1818,17 @@ def _fetch_bulk_file(
 
     With *cache*, a ``(manager, key)`` pair, the mirror's copy is used only
     if `mirror_may_replace` holds for the record under *key* at that moment.
-    When that record already holds the mirror's bytes, they are linked into
-    *path* and nothing is downloaded, with a warning that names the time the
-    mirror last saw OECD serve them. When OECD announced a newer version,
-    the mirror has nothing newer to give, so the cached copy is kept and the
-    warning names both versions. The record keeps its own version, source
-    and TTL (`Kept`), as `_mirror_token_stands_in` has it, unless OECD
-    announced the mirror's token, which the record then takes. Without a
-    cache, any copy the mirror holds will do.
+    When that record claims the mirror's copy by token or hash, the cached
+    file is hashed. If it has the mirror's size and SHA-256, it is linked
+    into *path* and nothing is downloaded, with a warning that names the
+    time the mirror last saw OECD serve it. When OECD announced a newer
+    version, the mirror has nothing newer to give, so the cached copy is
+    kept and the warning names both versions. The record keeps its own
+    version, source, TTL and release (`Kept`), as `_mirror_token_stands_in`
+    has it, unless OECD announced the mirror's token, which the record then
+    takes (`_kept_record`). A cached file that does not match, such as a
+    damaged one, is replaced by a verified download of the mirror's copy.
+    Without a cache, any copy the mirror holds will do.
 
     Args:
         url: The percent-encoded OECD URL.
@@ -1825,6 +1837,9 @@ def _fetch_bulk_file(
         announced: The version OECD announced for *url*, or None.
         cache: The cache and key the bytes are for, or None for a read that
             caches nothing.
+        release: The annotation label's release id, or None to record no
+            release. It names the bytes only when they carry *announced*,
+            the token OECD's probe confirmed.
 
     Returns:
         A `Delivery` for the bytes written, ``None`` for an OECD download
@@ -1832,7 +1847,9 @@ def _fetch_bulk_file(
         from OECD carry their response's Last-Modified header. Bytes from the
         mirror carry its token, its SHA-256, source ``"mirror"`` and the
         Last-Modified header OECD served them with, as the manifest records
-        it.
+        it. The delivery's ``release`` is *release* for bytes carrying
+        *announced*, else the manifest's ``label_release`` for the mirror's
+        bytes, else None (`_delivered_release`).
 
     Raises:
         BulkDownloadHTTPError: Any error OECD answered with. A refusal the
@@ -1852,6 +1869,9 @@ def _fetch_bulk_file(
             m.last_modified,
             source="mirror",
             content_hash=f"sha256:{m.sha256}",
+            release=_delivered_release(
+                m.token, announced=announced, release=release, mirrored=m
+            ),
         )
         if cache is not None:
             found = _identified_record(*cache, m)
@@ -1863,7 +1883,11 @@ def _fetch_bulk_file(
                     "than the cached copy, so it was not used."
                 )
                 raise
-            if found is not None and holds_mirror_copy(found[1], m):
+            if (
+                found is not None
+                and holds_mirror_copy(found[1], m)
+                and _holds_mirror_bytes(*found, m)
+            ):
                 _link_or_copy(found[0], path)
                 seen = f"{m.checked_at:%Y-%m-%d %H:%M} UTC"
                 if announced not in (None, m.token):
@@ -1879,10 +1903,111 @@ def _fetch_bulk_file(
                         f"the bulk-file mirror's version {m.token}, last seen on "
                         f"OECD at {seen}, so it was kept."
                     )
-                return fetched if announced == m.token else Kept(found[1])
+                kept = _kept_record(found[1], m, announced, release)
+                # The kept file is *path*, a link to or copy of the checked one.
+                return Kept({**kept, **_hash_stamp(path)})
         _download_from_mirror(refusal, m, path, base=base)
         return fetched
-    return validator
+    if validator is None or release is None:
+        return validator
+    return replace(
+        validator,
+        release=_delivered_release(
+            validator.version, announced=announced, release=release
+        ),
+    )
+
+
+def _delivered_release(
+    version: str | None,
+    *,
+    announced: str | None,
+    release: str | None,
+    mirrored: MirrorFile | None = None,
+) -> str | None:
+    """The release id of bytes delivered under *version*.
+
+    The annotation's *release* names the bytes when OECD's probe announced
+    their token. Otherwise the mirror's bytes take the release the manifest
+    recorded for them, and OECD's bytes take none, since no probe confirmed
+    what they are. A caller that passes no *release* records none.
+    """
+    if release is None:
+        return None
+    if version is not None and version == announced:
+        return release
+    return None if mirrored is None else mirrored.label_release
+
+
+def _holds_mirror_bytes(
+    path: Path, record: typing.Mapping[str, typing.Any], m: MirrorFile
+) -> bool:
+    """Whether the file at *path*, described by *record*, has *m*'s size and SHA-256.
+
+    The file is hashed unless *record* holds a hash taken of it
+    (`_file_content_hash`). A file another process removed does not hold
+    *m*'s bytes.
+    """
+    try:
+        return (
+            path.stat().st_size == m.size
+            and _file_content_hash(path, record) == f"sha256:{m.sha256}"
+        )
+    except FileNotFoundError:
+        return False
+
+
+def _file_content_hash(path: Path, record: typing.Mapping[str, typing.Any]) -> str:
+    """The ``sha256:<hex>`` digest of the file at *path*, which *record* describes.
+
+    *record*'s ``content_hash`` is taken as the digest while the file's size
+    and modification time still equal the ``hashed_size`` and
+    ``hashed_mtime_ns`` recorded beside it (`_hash_stamp`), so a cached CRS
+    file of about 1 GB is read once rather than on every read. Otherwise the
+    file is hashed.
+
+    Raises:
+        FileNotFoundError: If the file is gone.
+    """
+    content_hash = record.get("content_hash")
+    if content_hash is not None and all(
+        record.get(field) == value for field, value in _hash_stamp(path).items()
+    ):
+        return content_hash
+    return f"sha256:{file_sha256(path)}"
+
+
+def _hash_stamp(path: Path) -> dict[str, int]:
+    """The record fields that tie a ``content_hash`` to the file at *path* now.
+
+    Raises:
+        FileNotFoundError: If the file is gone.
+    """
+    stat = path.stat()
+    return {"hashed_size": stat.st_size, "hashed_mtime_ns": stat.st_mtime_ns}
+
+
+def _kept_record(
+    record: typing.Mapping[str, typing.Any],
+    m: MirrorFile,
+    announced: str | None,
+    release: str | None,
+) -> dict[str, typing.Any]:
+    """The record of a cached copy whose bytes are checked to be *m*'s.
+
+    Its source, TTL and release stay as they were. It records *m*'s
+    SHA-256, and takes *m*'s Last-Modified date when it has none, unless it
+    was registered. When OECD announced *m*'s token, the record takes that
+    token and, if the caller records one, the annotation's *release*.
+    """
+    kept = {**record, "content_hash": f"sha256:{m.sha256}"}
+    if announced == m.token:
+        kept.update(version=m.token, version_kind=m.token_kind)
+        if release is not None:
+            kept["release"] = release
+    if record.get("source") != "registered" and not record.get("last_modified"):
+        kept["last_modified"] = m.last_modified
+    return kept
 
 
 def _mirror_token_stands_in(manager: CacheManager, key: str, m: MirrorFile) -> bool:
@@ -1905,8 +2030,10 @@ def _identified_record(
     """The cached payload under *key* and its record, hashed when it could be *m*.
 
     A record that carries neither *m*'s token nor a content hash, and whose
-    file is *m*'s size, has its file hashed once and the hash recorded, so
-    `holds_mirror_copy` decides on the record alone. A file of another size
+    file is *m*'s size, has its file hashed once and the hash recorded with
+    the file's size and modification time (`_hash_stamp`), so
+    `holds_mirror_copy` decides on the record alone and `_holds_mirror_bytes`
+    need not hash the file again. A file of another size
     cannot hold *m*'s bytes and is not read.
 
     Outside the cache lock another process can remove the file after its
@@ -1924,11 +2051,12 @@ def _identified_record(
     try:
         if path.stat().st_size != m.size:
             return path, record
-        content_hash = f"sha256:{file_sha256(path)}"
+        stamp = _hash_stamp(path)
+        content_hash = _file_content_hash(path, record)
     except FileNotFoundError:
         return None
-    manager.set_content_hash(key, content_hash, payload_id=_payload_id(record))
-    return path, {**record, "content_hash": content_hash}
+    manager.set_content_hash(key, content_hash, payload_id=_payload_id(record), **stamp)
+    return path, {**record, "content_hash": content_hash, **stamp}
 
 
 def _link_or_copy(source: Path, dest: Path) -> None:
@@ -2169,6 +2297,8 @@ def bulk_download_aiddata(
     Returns:
         pd.DataFrame | None: DataFrame if not saving, else None.
     """
+    _reject_url_save_path(save_to_path, name="save_to_path")
+
     if save_to_path:
         logger.info(f"The file will be saved to {save_to_path}.")
     else:
@@ -2505,6 +2635,8 @@ def get_bulk_file_url(
             version is discovered automatically.
         bypass_annotation_cache: If ``True``, bypass the 7-day HTTP cache on
             the dataflow XML fetch and overwrite it with a fresh response.
+            Also re-reads the latest dataflow version and skips the cached
+            one.
 
     Returns:
         str: The resolved, percent-encoded, allowlist-checked URL.
@@ -2552,7 +2684,10 @@ def get_bulk_file_url_with_version(
 
     The version to query is determined as follows:
 
-    1. If *latest_flow* is provided, try that version first.
+    1. If *latest_flow* is provided, try that version first, unless
+       *bypass_annotation_cache* is set: then discovery runs first and
+       *latest_flow* is the fallback, since the old version may still answer
+       with a retired file.
     2. If it fails (non-2xx, or the label isn't found), call
        :func:`~oda_reader.download.version_discovery.discover_latest_version`
        to obtain the authoritative latest version and retry once.
@@ -2569,6 +2704,8 @@ def get_bulk_file_url_with_version(
             version is discovered automatically.
         bypass_annotation_cache: If ``True``, bypass the 7-day HTTP cache on
             the dataflow XML fetch and overwrite it with a fresh response.
+            Also re-reads the latest dataflow version and skips the cached
+            one.
             Used by `bulk_download_parquet`'s stale-annotation recovery,
             for the narrower case that recovery covers (a retired dataflow
             version, or a renamed/moved file -- not routine republishing,
@@ -2675,21 +2812,33 @@ def _resolve_bulk_file(
         url, release = result
         return _finalize_resolved_url(url), release
 
-    # --- Step 1: try an explicit version if provided ---
-    if latest_flow is not None:
-        result = _try_version(latest_flow)
-        if result is not None:
-            return _finalize(result)
-
-    # --- Step 2 (or Step 1 when latest_flow is None): use version discovery ---
-    if dataflow_id is not None:
+    def _try_discovered() -> tuple[str, str | None] | None:
+        if dataflow_id is None:
+            return None
         try:
-            discovered_version = discover_latest_version(dataflow_id)
-            result = _try_version(discovered_version)
-            if result is not None:
-                return _finalize(result)
+            discovered_version = discover_latest_version(
+                dataflow_id, refresh=bypass_annotation_cache
+            )
+            return _try_version(discovered_version)
         except (ConnectionError, ValueError):
             logger.info("Version discovery failed; falling back to version scan.")
+            return None
+
+    def _try_explicit() -> tuple[str, str | None] | None:
+        return None if latest_flow is None else _try_version(latest_flow)
+
+    # A bypass means the caller's URL went stale. An explicit version may
+    # still answer 200 with the retired file, so discovery goes first and the
+    # explicit version is the fallback. Otherwise the explicit version leads.
+    attempts = (
+        (_try_discovered, _try_explicit)
+        if bypass_annotation_cache
+        else (_try_explicit, _try_discovered)
+    )
+    for attempt in attempts:
+        result = attempt()
+        if result is not None:
+            return _finalize(result)
 
     # --- Step 3: fall back to a decrement scan from 2.0 ---
     start = latest_flow if latest_flow is not None else 2.0

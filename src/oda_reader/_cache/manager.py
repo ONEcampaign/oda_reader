@@ -43,12 +43,12 @@ class Kept:
     """A fetcher's answer that the payload cached under its key is already current.
 
     The fetcher writes that payload's bytes to its path, and
-    ``ensure_record`` keeps the record with its version, source, content
-    hash, TTL and payload id, restarting only its download time.
+    ``ensure_record`` stores *record* with its version, source, content
+    hash, TTL, release and payload id, restarting its download time.
 
     Attributes:
         record: The manifest record of the cached payload, read under the
-            cache lock.
+            cache lock, with any field the fetcher learned about its bytes.
     """
 
     record: Mapping[str, Any]
@@ -59,8 +59,9 @@ class Delivery:
     """What a `CacheEntry` fetcher delivered.
 
     ``version`` and ``version_kind`` are the ``(token, kind)`` pair a fetcher
-    may return instead. ``source`` and ``content_hash`` are keyword-only, so
-    a positional third argument can only be ``last_modified``.
+    may return instead. ``source``, ``content_hash`` and ``release`` are
+    keyword-only, so a positional third argument can only be
+    ``last_modified``.
 
     Attributes:
         version: The version token of the bytes written (an ETag, else a
@@ -74,6 +75,9 @@ class Delivery:
             ``"mirror"`` for bytes from the bulk-file mirror.
         content_hash: The ``sha256:<hex>`` digest of the bytes, when the
             fetcher knows it, or ``None``.
+        release: The readable release id of the bytes, such as
+            ``"v20261006"``, when the fetcher knows it, or ``None``. The
+            record stores it as its ``release``.
     """
 
     version: str | None
@@ -82,6 +86,7 @@ class Delivery:
     _: KW_ONLY
     source: Literal["download", "mirror"] = "download"
     content_hash: str | None = None
+    release: str | None = None
 
 
 @dataclass(frozen=True)
@@ -115,9 +120,11 @@ class CacheEntry:
             from, recorded so ``find_entry`` can match it offline
         label: Optional EXT_RESOURCE annotation label within ``flow_url``
         release: Optional readable release id for the payload, such as the
-            ``v20260803`` date OECD appends to a CRS annotation label.
-            Recorded only when the stored version equals ``version``, so it
-            never describes a payload the version check could not confirm.
+            ``v20260803`` date OECD appends to a CRS annotation label. A
+            cache hit records it when the cached version equals
+            ``version``, so it never describes a payload the version check
+            could not confirm. A fetch records the `Delivery`'s ``release``,
+            since the fetcher knows which bytes it delivered.
     """
 
     key: str
@@ -211,9 +218,9 @@ class CacheManager:
 
         The record describes the payload at the returned path, so a cache hit
         reports the version stored with that payload, not ``entry.version``,
-        and a fetch records the version and source the fetcher returned for
-        the bytes it wrote. A fetcher that returns `Kept` leaves the record
-        as it was, apart from its download time. A fetch that delivers a
+        and a fetch records the version, source and release the fetcher
+        returned for the bytes it wrote. A fetcher that returns `Kept` stores the record
+        it returns, with a new download time. A fetch that delivers a
         version other than ``entry.version`` logs a warning when the host
         announced that version (``entry.version_source``).
         A hit fills in any of ``url``, ``flow_url`` and ``label`` the record
@@ -298,7 +305,6 @@ class CacheManager:
                 "url": entry.url,
                 "flow_url": entry.flow_url,
                 "label": entry.label,
-                "release": _confirmed_release(entry, version),
             }
             manifest[entry.key] = record
             self._save_manifest(manifest)
@@ -476,7 +482,15 @@ class CacheManager:
         entry_key, record = max(matches, key=lambda m: _recency(m[1]))
         return entry_key, self.base_dir / record["filename"], record
 
-    def set_content_hash(self, key: str, content_hash: str, *, payload_id: str) -> bool:
+    def set_content_hash(
+        self,
+        key: str,
+        content_hash: str,
+        *,
+        payload_id: str,
+        hashed_size: int | None = None,
+        hashed_mtime_ns: int | None = None,
+    ) -> bool:
         """Record *content_hash* on the entry ``key``, if it still holds ``payload_id``.
 
         Args:
@@ -485,6 +499,11 @@ class CacheManager:
             payload_id: The ``_payload_id`` of the record the caller hashed
                 the payload of. A different id means the payload was
                 replaced in the meantime, and nothing is written.
+            hashed_size: The payload file's size in bytes when it was hashed.
+            hashed_mtime_ns: The payload file's ``st_mtime_ns`` when it was
+                hashed. While the file's size and modification time still
+                match, a reader may trust *content_hash* without hashing the
+                file again. Fields left None are removed from the record.
 
         Returns:
             True if the hash was recorded.
@@ -495,6 +514,12 @@ class CacheManager:
             if record is None or _payload_id(record) != payload_id:
                 return False
             record["content_hash"] = content_hash
+            stamp = {"hashed_size": hashed_size, "hashed_mtime_ns": hashed_mtime_ns}
+            for field, value in stamp.items():
+                if value is None:
+                    record.pop(field, None)
+                else:
+                    record[field] = value
             self._save_manifest(manifest)
             return True
 
@@ -938,12 +963,14 @@ def _delivery_fields(delivered: Delivery | tuple[str, str] | None) -> dict[str, 
             "version_kind": version_kind,
             "last_modified": None,
             "source": "download",
+            "release": None,
         }
     fields = {
         "version": delivered.version,
         "version_kind": delivered.version_kind,
         "last_modified": delivered.last_modified,
         "source": delivered.source,
+        "release": delivered.release,
     }
     if delivered.content_hash is not None:
         fields["content_hash"] = delivered.content_hash

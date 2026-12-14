@@ -152,6 +152,8 @@ class TestManifestModel:
             (("files", _OECD_URL, "object"), f"other/crs/{_SHA}.zip"),
             (("files", _OECD_URL, "object"), f"oecd/../{_SHA}.zip"),
             (("files", _OECD_URL, "checked_at"), "yesterday"),
+            (("files", _OECD_URL, "checked_at"), "0001-01-01T00:00:00+01:00"),
+            (("generated_at",), "9999-12-31T23:59:59-01:00"),
             (("files", _OECD_URL, "last_modified"), 20261008),
         ],
     )
@@ -200,6 +202,7 @@ class TestManifestModel:
             "[]",
             json.dumps({**_MANIFEST, "files": {"http://x.oecd.org/f": {}}}),
             json.dumps({**_MANIFEST, "files": {"https://[": {}}}),
+            pytest.param("[" * 100_000, id="deeply-nested"),
         ],
     )
     def test_rejects_malformed_document(self, text):
@@ -234,6 +237,47 @@ class TestMirrorMayReplace:
     )  # fmt: skip
     def test_rule(self, record, announced, expected):
         assert mirror_may_replace(record, _entry(), announced) is expected
+
+    # The mirror's copy was last modified on OECD on 8 October and last seen
+    # there on 2 November.
+    @pytest.mark.parametrize(
+        ("downloaded_at", "cached", "mirrored", "expected"),
+        [
+            # Both upstream dates known: they alone decide.
+            ("2026-11-03T00:00:00+0000", "Mon, 05 Oct 2026 08:00:00 GMT",
+             "Thu, 08 Oct 2026 09:15:00 GMT", True),
+            ("2026-11-01T00:00:00+0000", "Fri, 09 Oct 2026 08:00:00 GMT",
+             "Thu, 08 Oct 2026 09:15:00 GMT", False),
+            ("2026-11-01T00:00:00+0000", "Thu, 08 Oct 2026 09:15:00 GMT",
+             "Thu, 08 Oct 2026 09:15:00 GMT", False),
+            # A manifest entry without the date: the cached copy's upstream
+            # date against the time the mirror last saw OECD serve its copy.
+            ("2026-11-03T00:00:00+0000", "Fri, 09 Oct 2026 08:00:00 GMT",
+             None, True),
+            ("2026-11-01T00:00:00+0000", "Tue, 03 Nov 2026 08:00:00 GMT",
+             None, False),
+            # A record without the date: its download time stands in.
+            ("2026-11-01T00:00:00+0000", None,
+             "Thu, 08 Oct 2026 09:15:00 GMT", True),
+            ("2026-11-03T00:00:00+0000", None,
+             "Thu, 08 Oct 2026 09:15:00 GMT", False),
+            # An unreadable date counts as missing.
+            ("2026-11-01T00:00:00+0000", "not a date",
+             "Thu, 08 Oct 2026 09:15:00 GMT", True),
+            ("2026-11-03T00:00:00+0000", "Mon, 05 Oct 2026 08:00:00 GMT",
+             "not a date", True),
+        ],
+    )  # fmt: skip
+    def test_upstream_dates_decide(self, downloaded_at, cached, mirrored, expected):
+        record = {
+            "version": "old",
+            "downloaded_at": downloaded_at,
+            "last_modified": cached,
+        }
+
+        assert mirror_may_replace(record, _entry(last_modified=mirrored), None) is (
+            expected
+        )
 
 
 @pytest.mark.unit

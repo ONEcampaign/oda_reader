@@ -85,6 +85,19 @@ function failedPrecondition(
   return null;
 }
 
+/**
+ * Whether an `If-Range` validator still describes the object (RFC 9110 section 13.1.5). Only a
+ * strong entity tag that equals the current tag, or an HTTP date equal to Last-Modified, passes.
+ * A weak tag or an unparsable value never does, so the caller sends the whole object.
+ */
+function ifRangeMatches(value: string, object: R2Object): boolean {
+  const tag = value.trim();
+  if (tag.startsWith('"') || tag.startsWith("W/")) {
+    return !tag.startsWith("W/") && !object.httpEtag.startsWith("W/") && tag === object.httpEtag;
+  }
+  return Date.parse(tag) === Math.floor(object.uploaded.getTime() / 1000) * 1000;
+}
+
 type ByteRange = { offset: number; length: number };
 
 /**
@@ -142,14 +155,24 @@ export default {
     object.writeHttpMetadata(headers);
     headers.set("etag", object.httpEtag);
     headers.set("accept-ranges", "bytes");
+    headers.set("last-modified", object.uploaded.toUTCString());
 
     const status = failedPrecondition(request.headers, object);
     if (status !== null) return new Response(null, { status, headers });
 
-    const range = parseRange(request.headers.get("range"), object.size);
+    // A resumed download whose validator no longer matches restarts as a full 200.
+    const ifRange = request.headers.get("if-range");
+    const rangeHeader =
+      ifRange === null || ifRangeMatches(ifRange, object) ? request.headers.get("range") : null;
+    const range = parseRange(rangeHeader, object.size);
     if (range === "unsatisfiable") {
-      return text(416, "Range not satisfiable", {
-        "content-range": `bytes */${object.size}`,
+      headers.set("content-range", `bytes */${object.size}`);
+      headers.set("content-type", "text/plain; charset=utf-8");
+      headers.set("cache-control", "no-store");
+      headers.delete("content-length");
+      return new Response(request.method === "GET" ? "Range not satisfiable\n" : null, {
+        status: 416,
+        headers,
       });
     }
     headers.set("content-length", String(range?.length ?? object.size));
