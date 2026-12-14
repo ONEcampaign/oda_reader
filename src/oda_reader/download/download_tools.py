@@ -2222,7 +2222,9 @@ def _resolve_bulk_file(
     # --- Step 2 (or Step 1 when latest_flow is None): use version discovery ---
     if dataflow_id is not None:
         try:
-            discovered_version = discover_latest_version(dataflow_id)
+            discovered_version = discover_latest_version(
+                dataflow_id, refresh=bypass_annotation_cache
+            )
             result = _try_version(discovered_version)
             if result is not None:
                 return _finalize(result)

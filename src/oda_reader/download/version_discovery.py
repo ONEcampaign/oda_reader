@@ -168,7 +168,9 @@ def _parse_dataflow_structure(xml_text: str, dataflow_id: str) -> DataflowStruct
     )
 
 
-def resolve_dataflow(dataflow_id: str, version: str | None = None) -> DataflowStructure:
+def resolve_dataflow(
+    dataflow_id: str, version: str | None = None, *, refresh: bool = False
+) -> DataflowStructure:
     """Resolve a dataflow version and the order of its key dimensions.
 
     Results are cached in-process by ``(dataflow_id, version)``. An explicit
@@ -181,6 +183,8 @@ def resolve_dataflow(dataflow_id: str, version: str | None = None) -> DataflowSt
         dataflow_id: The SDMX dataflow identifier, e.g. ``DSD_DAC1@DF_DAC1``.
         version: The dataflow version to read, e.g. ``"1.5"``. ``None`` reads
             the latest published version.
+        refresh: If ``True``, skip the in-process cache and the HTTP cache and
+            read the OECD's current answer, then store it.
 
     Returns:
         DataflowStructure: The resolved version and its dimension IDs in key
@@ -193,7 +197,7 @@ def resolve_dataflow(dataflow_id: str, version: str | None = None) -> DataflowSt
     """
     key = (dataflow_id, version)
     cached = _structure_cache.get(key)
-    if cached is not None:
+    if cached is not None and not refresh:
         structure, resolved_at = cached
         if version is not None or monotonic() - resolved_at < _LATEST_TTL_SECONDS:
             return structure
@@ -202,7 +206,7 @@ def resolve_dataflow(dataflow_id: str, version: str | None = None) -> DataflowSt
     status_code, text, _ = get_response_text(
         url,
         headers={},
-        force_refresh=_bypass_http_cache_until_resolved and cached is None,
+        force_refresh=refresh or (_bypass_http_cache_until_resolved and cached is None),
     )
 
     if status_code == 404 and version is not None:
@@ -225,11 +229,13 @@ def resolve_dataflow(dataflow_id: str, version: str | None = None) -> DataflowSt
     return structure
 
 
-def discover_latest_version(dataflow_id: str) -> str:
+def discover_latest_version(dataflow_id: str, *, refresh: bool = False) -> str:
     """Return the latest published version of a dataflow.
 
     Args:
         dataflow_id: The SDMX dataflow identifier, e.g. ``DSD_DAC1@DF_DAC1``.
+        refresh: If ``True``, bypass the cached latest version, as in
+            :func:`resolve_dataflow`.
 
     Returns:
         str: The latest version string, e.g. ``"1.7"``.
@@ -238,7 +244,7 @@ def discover_latest_version(dataflow_id: str) -> str:
         ConnectionError: If the metadata endpoint returns a non-2xx status.
         ValueError: If the response lacks the dataflow or its key dimensions.
     """
-    return resolve_dataflow(dataflow_id).version
+    return resolve_dataflow(dataflow_id, refresh=refresh).version
 
 
 def clear_version_cache() -> None:
