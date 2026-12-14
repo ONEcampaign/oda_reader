@@ -8,6 +8,11 @@
   `ScannedTable.label_release` and `BulkFileInfo.label_release` carry Multisystem's id as well
   as CRS's, and `published` can differ from the date in either.
 
+- **`refresh=True` on `scan()`, `lease()`, `release()` and `label_release()` also bypasses the
+  cached latest dataflow version.** A refreshed call resolves the version the OECD publishes at
+  the time of the call, with no need for `clear_version_cache()` first. Calls without `refresh`
+  keep using the cache.
+
 ## 1.16.0 (2026-10-29)
 
 - **`scan()`, `lease()` and `release()` accept `"dac2b"`.** DAC2B is converted from its zipped CSV
