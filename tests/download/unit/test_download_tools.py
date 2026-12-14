@@ -14,11 +14,10 @@ import pytest
 import requests
 
 from oda_reader import BulkDownloadChallengeError as PublicBulkDownloadChallengeError
-from oda_reader import crdf
+from oda_reader import aiddata, crdf
 from oda_reader._cache.lease import release_lease, take_lease
 from oda_reader._cache.manager import CacheManager
 from oda_reader._logging import _warn_once
-from oda_reader.aiddata import download_aiddata
 from oda_reader.common import get_data_from_api
 from oda_reader.crdf import download_crdf_file
 from oda_reader.download import download_tools as dt
@@ -2587,6 +2586,11 @@ class TestLazyIteratorCorruptionEviction:
         assert combined["col1"].tolist() == [1, 4]
 
 
+def _no_fetch(*args, **kwargs):
+    raise AssertionError("fetched before the save path was checked")
+
+
+@pytest.mark.parametrize("url", ["gs://bucket/x", Path("gs://bucket/x")])
 @pytest.mark.parametrize(
     "call",
     [
@@ -2595,17 +2599,83 @@ class TestLazyIteratorCorruptionEviction:
             Path("x.parquet"), "https://h/x.parquet", save_to_path=p
         ),
         lambda p: dt._save_or_return_excel_files_from_content(b"", save_to_path=p),
-        lambda p: download_aiddata(save_to_path=p),
+        lambda p: bulk_download_parquet(url="https://h/x.parquet", save_to_path=p),
+        lambda p: bulk_download_parquet(
+            flow_url="f", label="l", save_to_path=p, offline=True
+        ),
+        lambda p: dt.bulk_download_aiddata(save_to_path=p),
     ],
-    ids=["zip", "bare_parquet", "excel", "aiddata"],
+    ids=["zip", "bare_parquet", "excel", "parquet", "offline", "aiddata"],
 )
-def test_url_save_to_path_is_rejected_and_writes_nothing(call, tmp_path, monkeypatch):
+def test_url_save_to_path_is_rejected_and_writes_nothing(
+    call, url, tmp_path, monkeypatch
+):
     monkeypatch.chdir(tmp_path)
+    for name in (
+        "bulk_cache_manager",
+        "_read_cached_bulk_file",
+        "_download_aiddata_response",
+    ):
+        monkeypatch.setattr(dt, name, _no_fetch)
 
     with pytest.raises(ValueError):
-        call("gs://bucket/x")
+        call(url)
 
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("path", ["C:/data/x.parquet", "C:\\data\\x.parquet"])
+def test_windows_drive_is_not_a_url(path):
+    dt._reject_url_save_path(path, name="save_to_path")
+
+
+def test_bulk_download_aiddata_saves_parquet_suffix(tmp_path, monkeypatch):
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as z:
+        z.writestr("AidDataGCDF.xlsx", b"")
+    monkeypatch.setattr(dt, "_download_aiddata_response", buffer.getvalue)
+    monkeypatch.setattr(
+        pd,
+        "read_excel",
+        lambda *a, **k: pd.DataFrame(
+            {"AidData Parent ID": [1], "Contact Position": ["a"]}
+        ),
+    )
+
+    dt.bulk_download_aiddata(save_to_path=tmp_path)
+
+    assert [f.name for f in tmp_path.iterdir()] == ["AidDataGCDF.parquet"]
+
+
+def _stub_aiddata(monkeypatch):
+    monkeypatch.setattr(
+        aiddata, "bulk_download_aiddata", lambda: pd.DataFrame({"a": [1]})
+    )
+    monkeypatch.setattr(aiddata, "filter_years", lambda df, **k: df)
+    monkeypatch.setattr(aiddata, "read_schema_translation", lambda **k: {})
+    monkeypatch.setattr(aiddata, "convert_dtypes", lambda df, schema: df)
+    monkeypatch.setattr(aiddata, "preprocess", lambda df, schema: df)
+
+
+def test_download_aiddata_passes_a_url_to_to_parquet(monkeypatch):
+    _stub_aiddata(monkeypatch)
+    saved = []
+    monkeypatch.setattr(
+        pd.DataFrame, "to_parquet", lambda self, path, **k: saved.append(path)
+    )
+
+    assert aiddata.download_aiddata(save_to_path="gs://bucket/x.parquet") is None
+
+    assert saved == ["gs://bucket/x.parquet"]
+
+
+def test_download_aiddata_rejects_a_missing_parent_before_downloading(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(aiddata, "bulk_download_aiddata", _no_fetch)
+
+    with pytest.raises(ValueError):
+        aiddata.download_aiddata(save_to_path=tmp_path / "missing" / "x.parquet")
 
 
 def test_crdf_url_save_to_path_is_rejected_and_writes_nothing(tmp_path, monkeypatch):

@@ -20,7 +20,14 @@ from oda_reader._http_primitives import (
 )
 from oda_reader._logging import LEGACY_LOGGER_NAME
 
-_URL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+# Two or more scheme characters, so a Windows drive such as ``C:/`` is not a URL.
+# ``Path("gs://b/x")`` renders as ``gs:/b/x``, so one slash is enough to match.
+_URL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]+:/")
+
+
+def _is_url_path(save_to_path: Path | str | None) -> bool:
+    """Return True if *save_to_path* looks like ``gs://bucket/x`` or ``gs:/bucket/x``."""
+    return save_to_path is not None and bool(_URL_SCHEME_RE.match(str(save_to_path)))
 
 
 def _reject_url_save_path(save_to_path: Path | str | None, *, name: str) -> None:
@@ -33,7 +40,7 @@ def _reject_url_save_path(save_to_path: Path | str | None, *, name: str) -> None
         save_to_path: The value of the caller's save path argument.
         name: The argument name, used in the error message.
     """
-    if save_to_path is not None and _URL_SCHEME_RE.match(str(save_to_path)):
+    if _is_url_path(save_to_path):
         raise ValueError(
             f"{name} must be a local path, not a URL: {str(save_to_path)!r}."
         )

@@ -2,9 +2,16 @@
 
 ## Unreleased
 
-- **A `save_to_path` that is a URL such as `gs://bucket/x` raises `ValueError`.** It used to be
-  read as a relative path and wrote a local `gs:` directory. The check covers the bulk download
-  functions, `download_aiddata` (which had no check) and `download_crdf_file`.
+- **A `save_to_path` that is a URL such as `gs://bucket/x` raises `ValueError` before any
+  download.** The bulk download functions and `download_crdf_file` used to read it as a relative
+  path and write a local `gs:` directory.
+
+- **`download_aiddata` raises `ValueError` before downloading when the parent directory of a local
+  `save_to_path` does not exist.** A URL such as `gs://bucket/x.parquet` still reaches
+  `DataFrame.to_parquet`, which writes it through fsspec.
+
+- **`bulk_download_aiddata` saves the file with a `.parquet` suffix.** It wrote Parquet bytes to a
+  file named `.xlsx`.
 
 ## 1.16.0 (2026-10-29)
 

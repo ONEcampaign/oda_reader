@@ -773,7 +773,7 @@ def _save_or_return_excel_files_from_content(
 
         if save_to_path:
             save_to_path.mkdir(parents=True, exist_ok=True)
-            output_file = save_to_path / Path(excel_file).name
+            output_file = save_to_path / Path(excel_file).with_suffix(".parquet").name
             logger.info(f"Saving {excel_file} as parquet to {output_file}")
             df = df.astype(
                 {
@@ -1433,6 +1433,8 @@ def bulk_download_parquet(
         annotation once. Challenges and other 403 responses are reported
         immediately.
     """
+    _reject_url_save_path(save_to_path, name="save_to_path")
+
     if is_txt is not None:
         warnings.warn(
             "The 'is_txt' parameter is deprecated and will be removed in a future "
@@ -1746,6 +1748,8 @@ def bulk_download_aiddata(
     Returns:
         pd.DataFrame | None: DataFrame if not saving, else None.
     """
+    _reject_url_save_path(save_to_path, name="save_to_path")
+
     if save_to_path:
         logger.info(f"The file will be saved to {save_to_path}.")
     else:

@@ -3,7 +3,7 @@ from pathlib import Path
 import pandas as pd
 
 from oda_reader._cache import cache_info
-from oda_reader.common import _reject_url_save_path
+from oda_reader.common import _is_url_path
 from oda_reader.download.download_tools import (
     bulk_download_aiddata,
 )
@@ -62,16 +62,28 @@ def download_aiddata(
     Download the AidData from the website.
 
     Args:
-        save_to_path (Path | str): Path to save the raw data to.
+        save_to_path (Path | str): Parquet file to save the data to, local or a URL
+            that pandas can write (such as ``gs://bucket/x.parquet``). The parent
+            directory of a local path must exist.
         start_year (int): The start year of the data to return. This will filter based on commitment year. Optional
         end_year (int): The end year of the data to return. This will filter base on commitment year. Optional
         pre_process (bool): Whether to preprocess the data. Defaults to True.
     Returns:
         pd.DataFrame: The adiData data.
 
+    Raises:
+        ValueError: If the parent directory of a local `save_to_path` does not exist.
+
     """
 
-    _reject_url_save_path(save_to_path, name="save_to_path")
+    if (
+        save_to_path
+        and not _is_url_path(save_to_path)
+        and not Path(save_to_path).expanduser().parent.exists()
+    ):
+        raise ValueError(
+            f"The directory of save_to_path does not exist: {str(save_to_path)!r}."
+        )
 
     # Get data
     df = bulk_download_aiddata()
