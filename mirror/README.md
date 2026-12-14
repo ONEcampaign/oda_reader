@@ -16,7 +16,7 @@ security add-generic-password -s oda-mirror-r2 -a secret-access-key -w
 
 `refresher/run-refresh.sh` reads these two items. The account id `8b994c58b2ba94f032bbe3bc3fd97d52` is set in that script.
 
-The Cloud Run job reads the same two values from the Secret Manager secrets `oda-mirror-r2-access-key-id` and `oda-mirror-r2-secret-access-key` in `prod-fin-observatory`. R2's S3 secret access key is the SHA-256 hex digest of the API token's value, so `oda-mirror-r2-secret-access-key` holds that digest, the same string as the Keychain item `secret-access-key`. After rotating the token, update both copies. Run these commands in a separate Terminal window, outside Claude Code: a `!` command there gets no standard input, so `--data-file=-` would store an empty secret.
+The Cloud Run job reads the same two values from the Secret Manager secrets `oda-mirror-r2-access-key-id` and `oda-mirror-r2-secret-access-key` in `prod-fin-observatory`. R2's S3 secret access key is the SHA-256 hex digest of the API token's value, so `oda-mirror-r2-secret-access-key` holds that digest, the same string as the Keychain item `secret-access-key`. After rotating the token, update both copies. Run these commands in a separate Terminal window, outside Claude Code. A `!` command there gets no standard input, so `--data-file=-` would store an empty secret.
 
 ```bash
 security find-generic-password -s oda-mirror-r2 -a access-key-id -w | tr -d '\n' \
@@ -68,7 +68,7 @@ Two alert policies email `dfo-alerts@one.org`. Their text, in `cloudrun/policy-*
 
 To respond:
 
-1. Check whether the mirror is already current, since the 09:30 laptop run may have refreshed it. A laptop success does not close a Cloud Run alert; the next successful execution does.
+1. Check whether the mirror is already current, since the 09:30 laptop run may have refreshed it. A laptop success does not close a Cloud Run alert. The next successful execution does.
 
    ```bash
    curl -s https://bulk.developmentfinance.org/oecd/manifest.json | jq '.generated_at, [.files[] | .checked_at]'
@@ -102,7 +102,7 @@ uv run --group mirror python -m scripts.mirror.refresh_oecd_mirror [--dry-run] [
 
 `--dry-run` prints what would change and writes nothing. `--dataset` limits the run to one dataset and can repeat. The names are `crs`, `crs-reduced`, `dac1`, `dac2a`, `dac2b`, and `multisystem`. `R2_BUCKET` overrides the bucket name.
 
-A run probes each file's version token and downloads only files whose token changed or whose object the bucket no longer holds at the recorded size. It refuses a download that is not a whole zip or parquet file. It exits 1 if any dataset failed, after refreshing the others. A failed dataset keeps its previous manifest entry.
+A run probes each file's version token and downloads only files whose token changed or whose object is missing from the bucket or differs from the recorded size. It refuses a download that is not a whole zip or parquet file. It exits 1 if any dataset failed, after refreshing the others. A failed dataset keeps its previous manifest entry.
 
 One run at a time holds the lease `locks/oecd-refresh.json` in the bucket, which records the run's owner id, host, start time, and expiry 90 minutes later. That is longer than the job's one-hour timeout, and short enough that a lease left by a killed 05:30 UTC run has expired before the 09:30 laptop run, summer or winter. A second run that finds a live lease exits 1 with the holder and expiry in its message and writes nothing. A run publishes the manifest only if no other process changed it since the run read it, and otherwise exits 1 without publishing or deleting anything. A run that crashes leaves its lease live until it expires. If you are sure no refresh is running, clear it from `mirror/worker` with `npx wrangler r2 object delete developmentfinance-bulk/locks/oecd-refresh.json --remote`.
 

@@ -235,7 +235,7 @@ def scan(
             release, download time and column names.
 
     Raises:
-        ValueError: If `dataset` is not one of the four names, if both
+        ValueError: If `dataset` is not one of the five names, if both
             `refresh` and `offline` are True, or, online, if
             ``ODA_READER_BULK_MIRROR`` is not ``off`` or an https base URL.
         BulkFileNotCachedError: If `offline` is True and the cache holds no
@@ -327,7 +327,7 @@ def release(
     host. Nothing is downloaded, but a cached copy with no recorded token or
     hash is hashed once, which takes seconds for CRS. The cached copy online
     is the copy of the file at the URL OECD publishes now, the one `scan`
-    would serve; a copy of a URL OECD has retired does not count. When the
+    would serve. A copy of a URL OECD has retired does not count. When the
     host refuses the request with a Cloudflare challenge, a 403 or a 429,
     the token from the bulk-file mirror's manifest, read without a download,
     is returned if there is no cached copy, or if the cached copy is not the
@@ -351,7 +351,7 @@ def release(
         str: The release token.
 
     Raises:
-        ValueError: If `dataset` is not one of the four names, if both
+        ValueError: If `dataset` is not one of the five names, if both
             `refresh` and `offline` are True, or, online, if
             ``ODA_READER_BULK_MIRROR`` is not ``off`` or an https base URL.
             The setting is checked before any request.

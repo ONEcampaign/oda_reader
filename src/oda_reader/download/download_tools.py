@@ -1140,7 +1140,7 @@ def _stream_to_file(
 
 
 def _write_to_tempfile[T](write: typing.Callable[[Path], T]) -> tuple[Path, T]:
-    """Call *write* on a new temporary file; return the file and what *write* returned.
+    """Call *write* on a new temporary file and return the file with what *write* returned.
 
     When *write* raises, the partial temp file is removed so callers don't
     have to track a partial download to clean up.
@@ -1510,7 +1510,7 @@ def bulk_download_parquet(
     Note:
         If the resolved URL returns 404, the reader re-resolves the dataflow
         annotation once. A Cloudflare challenge, a 403 or a 429 sends the
-        reader to the bulk-file mirror; when the mirror cannot serve the file
+        reader to the bulk-file mirror. When the mirror cannot serve the file
         the error is raised at once, with no re-resolution. Other HTTP errors
         are also raised at once.
     """
@@ -1543,7 +1543,7 @@ def bulk_download_parquet(
         as_iterator=as_iterator,
         use_raw_cache=use_raw_cache,
         offline=offline,
-        # The caller's token has no recorded kind; only the token is read.
+        # The caller's token has no recorded kind. Only the token is read.
         probe=BulkProbe(None if version is None else (version, "etag")),
     )
 
@@ -1560,7 +1560,7 @@ def _bulk_download_parquet(
     offline: bool = False,
     probe: BulkProbe,
 ) -> pd.DataFrame | None | typing.Iterator[pd.DataFrame]:
-    """Download and read a bulk file; `bulk_download_parquet` documents the rest.
+    """Download and read a bulk file. `bulk_download_parquet` documents the rest.
 
     Args:
         probe: The version probe of `url`. Its token is the cache-invalidation
@@ -1910,7 +1910,7 @@ def _identified_record(
     cannot hold *m*'s bytes and is not read.
 
     Outside the cache lock another process can remove the file after its
-    record is read; that counts as no cached file.
+    record is read. That counts as no cached file.
 
     Returns:
         ``(path, record)``, or None when *key* has no cached file.
