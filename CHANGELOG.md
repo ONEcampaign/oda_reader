@@ -13,6 +13,18 @@
   the time of the call, with no need for `clear_version_cache()` first. Calls without `refresh`
   keep using the cache.
 
+- **A `save_to_path` that is a URL such as `gs://bucket/x` raises `ValueError` before any
+  download.** The bulk download functions and `download_crdf_file` used to read it as a relative
+  path and write a local `gs:` directory.
+
+- **`download_aiddata` checks `save_to_path` before downloading.** It raises `ValueError` for an
+  existing directory, a local path whose parent is not a directory, and a URL that `Path` collapsed
+  to one slash, such as `gs:/bucket/x.parquet`. An intact URL such as `gs://bucket/x.parquet` still
+  reaches `DataFrame.to_parquet`, which writes it through fsspec.
+
+- **`bulk_download_aiddata` saves the file with a `.parquet` suffix.** It wrote Parquet bytes to a
+  file named `.xlsx`.
+
 ## 1.16.0 (2026-10-29)
 
 - **`scan()`, `lease()` and `release()` accept `"dac2b"`.** DAC2B is converted from its zipped CSV

@@ -33,7 +33,7 @@ from oda_reader._http_primitives import (
     _get_http_session,
     _get_same_origin,
 )
-from oda_reader.common import ImporterPaths
+from oda_reader.common import ImporterPaths, _reject_url_save_path
 from oda_reader.download.download_tools import (
     _bulk_cache_key,
     _fetch_revalidation_validator,
@@ -218,8 +218,9 @@ def download_crdf_file(name: str, save_to_path: Path | str) -> Path:
 
     Raises:
         ValueError: If no file in the listing has this name, or the
-            destination falls outside *save_to_path*.
+            destination falls outside *save_to_path*, or *save_to_path* is a URL.
     """
+    _reject_url_save_path(save_to_path, name="save_to_path")
     listing = list_crdf_files()
     match = listing.loc[listing["name"] == name]
     if match.empty:

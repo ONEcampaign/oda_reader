@@ -1,10 +1,11 @@
 """Unit tests for download tools with mocked API responses."""
 
+import contextlib
 import io
 import logging
 import warnings
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import pandas as pd
 import pyarrow
@@ -13,10 +14,12 @@ import pytest
 import requests
 
 from oda_reader import BulkDownloadChallengeError as PublicBulkDownloadChallengeError
+from oda_reader import aiddata, crdf
 from oda_reader._cache.lease import release_lease, take_lease
 from oda_reader._cache.manager import CacheManager
 from oda_reader._logging import _warn_once
 from oda_reader.common import get_data_from_api
+from oda_reader.crdf import download_crdf_file
 from oda_reader.download import download_tools as dt
 from oda_reader.download.download_tools import (
     _WARNED_REVALIDATION_URLS,
@@ -2631,3 +2634,127 @@ class TestLazyIteratorCorruptionEviction:
         combined = pd.concat(chunks, ignore_index=True)
         assert len(combined) == 2
         assert combined["col1"].tolist() == [1, 4]
+
+
+def _no_fetch(*args, **kwargs):
+    raise AssertionError("fetched before the save path was checked")
+
+
+@pytest.mark.parametrize("url", ["gs://bucket/x", Path("gs://bucket/x")])
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda p: _save_or_return_parquet_files_from_content(b"", save_to_path=p),
+        lambda p: dt._save_or_return_bare_parquet(
+            Path("x.parquet"), "https://h/x.parquet", save_to_path=p
+        ),
+        lambda p: dt._save_or_return_excel_files_from_content(b"", save_to_path=p),
+        lambda p: bulk_download_parquet(url="https://h/x.parquet", save_to_path=p),
+        lambda p: bulk_download_parquet(
+            flow_url="f", label="l", save_to_path=p, offline=True
+        ),
+        lambda p: dt.bulk_download_aiddata(save_to_path=p),
+    ],
+    ids=["zip", "bare_parquet", "excel", "parquet", "offline", "aiddata"],
+)
+def test_url_save_to_path_is_rejected_and_writes_nothing(
+    call, url, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    for name in (
+        "bulk_cache_manager",
+        "_read_cached_bulk_file",
+        "_download_aiddata_response",
+    ):
+        monkeypatch.setattr(dt, name, _no_fetch)
+
+    with pytest.raises(ValueError):
+        call(url)
+
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("path", ["C:/data/x.parquet", "C:\\data\\x.parquet"])
+def test_windows_drive_is_not_a_url(path):
+    dt._reject_url_save_path(path, name="save_to_path")
+
+
+@pytest.mark.parametrize(
+    "path",
+    [str(PurePosixPath("gs://bucket/x")), str(PureWindowsPath("gs://bucket/x"))],
+    ids=["posix", "windows"],
+)
+def test_url_collapsed_by_path_is_rejected_on_either_os(path):
+    with pytest.raises(ValueError):
+        dt._reject_url_save_path(path, name="save_to_path")
+
+
+def test_bulk_download_aiddata_saves_parquet_suffix(tmp_path, monkeypatch):
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as z:
+        z.writestr("AidDataGCDF.xlsx", b"")
+    monkeypatch.setattr(dt, "_download_aiddata_response", buffer.getvalue)
+    monkeypatch.setattr(
+        pd,
+        "read_excel",
+        lambda *a, **k: pd.DataFrame(
+            {"AidData Parent ID": [1], "Contact Position": ["a"]}
+        ),
+    )
+
+    dt.bulk_download_aiddata(save_to_path=tmp_path)
+
+    assert [f.name for f in tmp_path.iterdir()] == ["AidDataGCDF.parquet"]
+
+
+def _stub_aiddata(monkeypatch):
+    monkeypatch.setattr(
+        aiddata, "bulk_download_aiddata", lambda: pd.DataFrame({"a": [1]})
+    )
+    monkeypatch.setattr(aiddata, "filter_years", lambda df, **k: df)
+    monkeypatch.setattr(aiddata, "read_schema_translation", lambda **k: {})
+    monkeypatch.setattr(aiddata, "convert_dtypes", lambda df, schema: df)
+    monkeypatch.setattr(aiddata, "preprocess", lambda df, schema: df)
+
+
+def test_download_aiddata_passes_a_url_to_to_parquet(monkeypatch):
+    _stub_aiddata(monkeypatch)
+    saved = []
+    monkeypatch.setattr(
+        pd.DataFrame, "to_parquet", lambda self, path, **k: saved.append(path)
+    )
+
+    assert aiddata.download_aiddata(save_to_path="gs://bucket/x.parquet") is None
+
+    assert saved == ["gs://bucket/x.parquet"]
+
+
+def test_download_aiddata_rejects_a_missing_parent_before_downloading(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(aiddata, "bulk_download_aiddata", _no_fetch)
+
+    with pytest.raises(ValueError):
+        aiddata.download_aiddata(save_to_path=tmp_path / "missing" / "x.parquet")
+
+
+def test_crdf_url_save_to_path_is_rejected_and_writes_nothing(tmp_path, monkeypatch):
+    """The file is listed and cached, so only the path check can stop the copy."""
+    cached = tmp_path / "cached.xlsx"
+    cached.write_bytes(b"x")
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    monkeypatch.chdir(workdir)
+    monkeypatch.setattr(
+        crdf,
+        "list_crdf_files",
+        lambda: pd.DataFrame({"name": ["x.xlsx"], "url": ["https://h/x.xlsx"]}),
+    )
+    monkeypatch.setattr(
+        crdf, "_fetch", lambda url: contextlib.nullcontext((cached, None, None))
+    )
+
+    with pytest.raises(ValueError):
+        download_crdf_file("x.xlsx", "gs://bucket/x")
+
+    assert list(workdir.iterdir()) == []

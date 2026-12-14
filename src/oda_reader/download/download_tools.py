@@ -35,6 +35,7 @@ from oda_reader.common import (
     API_RATE_LIMITER,
     _get_response_content,
     _get_response_text,
+    _reject_url_save_path,
     api_response_to_df,
 )
 from oda_reader.download.query_builder import QueryBuilder
@@ -555,6 +556,7 @@ def _save_or_return_parquet_files_from_content(
         list[pd.DataFrame] | Iterator[pd.DataFrame] | None
     """
 
+    _reject_url_save_path(save_to_path, name="save_to_path")
     save_to_path = Path(save_to_path).expanduser().resolve() if save_to_path else None
 
     with _open_zip(response_content=response_content) as z:
@@ -700,6 +702,7 @@ def _save_or_return_bare_parquet(
     """
     dest_name = Path(urlsplit(url).path).name or f"{parquet_path.name}.parquet"
 
+    _reject_url_save_path(save_to_path, name="save_to_path")
     if save_to_path:
         dest_dir = Path(save_to_path).expanduser().resolve()
         dest_dir.mkdir(parents=True, exist_ok=True)
@@ -747,6 +750,7 @@ def _save_or_return_excel_files_from_content(
     Returns:
         pd.DataFrame | None: The extracted DataFrame if not saving, else None.
     """
+    _reject_url_save_path(save_to_path, name="save_to_path")
     save_to_path = Path(save_to_path).expanduser().resolve() if save_to_path else None
 
     with zipfile.ZipFile(io.BytesIO(response_content)) as z:
@@ -769,7 +773,7 @@ def _save_or_return_excel_files_from_content(
 
         if save_to_path:
             save_to_path.mkdir(parents=True, exist_ok=True)
-            output_file = save_to_path / Path(excel_file).name
+            output_file = save_to_path / Path(excel_file).with_suffix(".parquet").name
             logger.info(f"Saving {excel_file} as parquet to {output_file}")
             df = df.astype(
                 {
@@ -1429,6 +1433,8 @@ def bulk_download_parquet(
         annotation once. Challenges and other 403 responses are reported
         immediately.
     """
+    _reject_url_save_path(save_to_path, name="save_to_path")
+
     if is_txt is not None:
         warnings.warn(
             "The 'is_txt' parameter is deprecated and will be removed in a future "
@@ -1742,6 +1748,8 @@ def bulk_download_aiddata(
     Returns:
         pd.DataFrame | None: DataFrame if not saving, else None.
     """
+    _reject_url_save_path(save_to_path, name="save_to_path")
+
     if save_to_path:
         logger.info(f"The file will be saved to {save_to_path}.")
     else:

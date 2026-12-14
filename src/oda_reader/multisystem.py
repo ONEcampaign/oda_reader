@@ -6,6 +6,7 @@ from pathlib import Path
 import pandas as pd
 
 from oda_reader._cache import cache_info
+from oda_reader.common import _reject_url_save_path
 from oda_reader.download.download_tools import (
     MULTI_FLOW_URL,
     bulk_download_parquet,
@@ -66,6 +67,8 @@ def bulk_download_multisystem(
         pd.DataFrame | Iterator[pd.DataFrame] | None
 
     """
+
+    _reject_url_save_path(save_to_path, name="save_to_path")
 
     url, version = (
         (None, None)

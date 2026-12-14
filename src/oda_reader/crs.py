@@ -6,6 +6,7 @@ from pathlib import Path
 import pandas as pd
 
 from oda_reader._cache import cache_info
+from oda_reader.common import _reject_url_save_path
 from oda_reader.download.download_tools import (
     CRS_FLOW_URL,
     bulk_download_parquet,
@@ -105,6 +106,8 @@ def download_crs_file(
 
     """
 
+    _reject_url_save_path(save_to_path, name="save_to_path")
+
     label = f"CRS {year} (dotStat format)"
     url, version = get_bulk_file_url_with_version(flow_url=CRS_FLOW_URL, label=label)
 
@@ -146,6 +149,8 @@ def bulk_download_crs(
         pd.DataFrame | Iterator[pd.DataFrame] | None
 
     """
+
+    _reject_url_save_path(save_to_path, name="save_to_path")
 
     label = CRS_REDUCED_BULK_LABEL if reduced_version else CRS_BULK_LABEL
     url, version = (
