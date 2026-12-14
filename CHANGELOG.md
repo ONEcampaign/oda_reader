@@ -1,14 +1,21 @@
 # Changelog for oda_reader
 
-## Unreleased
+## 1.17.0 (unreleased)
+
+- **Adds `label_release()`, which returns the release id OECD appends to a bulk dataset's
+  annotation label**, such as `v20261006`, with one request for the dataflow annotations and no
+  download, or `None` for DAC1, DAC2A and DAC2B, whose labels carry none.
+  `ScannedTable.label_release` and `BulkFileInfo.label_release` carry Multisystem's id as well
+  as CRS's, and `published` can differ from the date in either.
 
 - **A `save_to_path` that is a URL such as `gs://bucket/x` raises `ValueError` before any
   download.** The bulk download functions and `download_crdf_file` used to read it as a relative
   path and write a local `gs:` directory.
 
-- **`download_aiddata` raises `ValueError` before downloading when the parent directory of a local
-  `save_to_path` does not exist.** A URL such as `gs://bucket/x.parquet` still reaches
-  `DataFrame.to_parquet`, which writes it through fsspec.
+- **`download_aiddata` checks `save_to_path` before downloading.** It raises `ValueError` for an
+  existing directory, a local path whose parent is not a directory, and a URL that `Path` collapsed
+  to one slash, such as `gs:/bucket/x.parquet`. An intact URL such as `gs://bucket/x.parquet` still
+  reaches `DataFrame.to_parquet`, which writes it through fsspec.
 
 - **`bulk_download_aiddata` saves the file with a `.parquet` suffix.** It wrote Parquet bytes to a
   file named `.xlsx`.
