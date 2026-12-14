@@ -6,8 +6,9 @@ and the bucket holds the entry's object at its recorded size, it stamps the
 entry's ``checked_at`` and ``label_release``, and fills its ``last_modified``
 from the probe when the entry lacks one. Otherwise it downloads the file
 from OECD, checks that it is a whole zip or parquet file, uploads it to
-``oecd/<dataset>/<sha256><ext>`` unless the bucket already holds it, and
-replaces the entry. It writes the manifest last. A refresh deletes nothing,
+``oecd/<dataset>/<sha256><ext>``, and replaces the entry. When the bucket
+already holds that object it is copied onto itself in place of the upload, so
+its write time is new and a prune keeps it. It writes the manifest last. A refresh deletes nothing,
 so a replaced object stays in the bucket until a prune removes it.
 
 ``--prune`` runs a prune in place of a refresh. It deletes each dataset's
@@ -21,8 +22,9 @@ One run at a time, refresh or prune, holds the lease
 it with a conditional write and exits 1 without touching the bucket while
 another run's lease is live. A lease expires 90 minutes after it was taken,
 and a run that finds an expired or released lease takes it over. The manifest
-is published only if it still has the ETag read at the start of the run;
-otherwise the run exits 1 without publishing.
+is published only if it still has the ETag read at the start of the run and
+the lease is still the run's own; otherwise the run exits 1 without
+publishing.
 
 A dataset OECD challenges, or that fails for any other reason, keeps its
 entry unchanged, ``checked_at`` included. The script refreshes the other
@@ -203,17 +205,17 @@ def refresh_mirror(
 
     Raises:
         RefreshConflictError: If another run holds a live lease, in which
-            case nothing is written, or the manifest changed during this run,
-            in which case nothing is published.
+            case nothing is written, or the manifest or lease changed during
+            this run, in which case nothing is published.
         MirrorManifestError: If the bucket's manifest exists but is invalid.
             Nothing but the lease is written.
     """
     if dry_run:
-        return _refresh(client, bucket=bucket, datasets=datasets, dry_run=True)
+        return _refresh(client, bucket=bucket, datasets=datasets, held=None)
 
     held = _acquire_lease(client, bucket=bucket)
     try:
-        return _refresh(client, bucket=bucket, datasets=datasets, dry_run=False)
+        return _refresh(client, bucket=bucket, datasets=datasets, held=held)
     finally:
         _release_lease(client, bucket=bucket, held=held)
 
@@ -223,9 +225,10 @@ def _refresh(
     *,
     bucket: str,
     datasets: typing.Sequence[str],
-    dry_run: bool,
+    held: _Held | None,
 ) -> list[str]:
-    """`refresh_mirror` without the lease."""
+    """`refresh_mirror` under *held*, or a dry run when *held* is None."""
+    dry_run = held is None
     current, manifest_etag = _read_manifest(client, bucket=bucket)
     files = dict(current.files) if current is not None else {}
     failed: list[str] = []
@@ -241,10 +244,17 @@ def _refresh(
             logger.exception(f"{dataset}: refresh failed; its entry is unchanged.")
             failed.append(dataset)
 
-    if dry_run:
+    if held is None:
         logger.info("Dry run: wrote nothing.")
         return failed
 
+    # A run that outlived its lease may have had objects its entries name
+    # deleted by a prune that took the lease over.
+    if _etag(client, bucket=bucket, key=LOCK_KEY) != held.etag:
+        raise RefreshConflictError(
+            f"Another run took over {LOCK_KEY} during this run, so the run "
+            "published nothing. Run the refresher again."
+        )
     manifest = MirrorManifest(generated_at=_now(), attribution=ATTRIBUTION, files=files)
     # Publish only over the manifest this run started from, so a concurrent
     # write is never lost.
@@ -368,7 +378,8 @@ def _refresh_dataset(
         # The key names the bytes, so an object already stored at the
         # download's size holds them.
         if _stored_size(client, bucket=bucket, key=key) == size:
-            logger.info(f"{dataset}: {bucket} already holds {key}; skipping upload.")
+            _renew_object(client, bucket=bucket, key=key)
+            logger.info(f"{dataset}: {bucket} already holds {key}; renewed it.")
         else:
             client.upload_file(
                 str(path),
@@ -533,6 +544,25 @@ def _confirm_object(client: S3Client, *, bucket: str, key: str, size: int) -> No
         raise RefreshError(
             f"{bucket} holds {key} at {stored} bytes; the download was {size}."
         )
+
+
+def _renew_object(client: S3Client, *, bucket: str, key: str) -> None:
+    """Copy *key* onto itself so its LastModified is now.
+
+    A prune deletes unnamed objects written more than `PRUNE_MIN_AGE` ago, so
+    an old object a refresh is about to name again must look new. The copy
+    keeps the object's content type, cache control, and user metadata.
+    """
+    head = client.head_object(Bucket=bucket, Key=key)
+    client.copy_object(
+        Bucket=bucket,
+        Key=key,
+        CopySource={"Bucket": bucket, "Key": key},
+        MetadataDirective="REPLACE",
+        ContentType=head.get("ContentType", "application/octet-stream"),
+        CacheControl=head.get("CacheControl", _OBJECT_CACHE_CONTROL),
+        Metadata=head.get("Metadata", {}),
+    )
 
 
 def _stored_size(client: S3Client, *, bucket: str, key: str) -> int | None:

@@ -137,7 +137,24 @@ class FakeS3:
         assert Bucket == _BUCKET
         if Key not in self.objects:
             raise _ClientError("404", 404)
-        return {"ContentLength": len(self.objects[Key]), "ETag": self.etag(Key)}
+        return {
+            "ContentLength": len(self.objects[Key]),
+            "ETag": self.etag(Key),
+            **self.meta.get(Key, {}),
+        }
+
+    def copy_object(
+        self, *, Bucket, Key, CopySource, MetadataDirective, ContentType, **extra
+    ):
+        """Copy an object onto itself, as R2 does to rewrite its metadata."""
+        assert Bucket == _BUCKET
+        assert CopySource == {"Bucket": Bucket, "Key": Key}
+        assert MetadataDirective == "REPLACE"
+        if Key not in self.objects:
+            raise _ClientError("NoSuchKey", 404)
+        self.meta[Key] = {"ContentType": ContentType, **extra}
+        self.modified[Key] = _T0
+        self.ops.append(("copy", Key))
 
     def delete_object(self, *, Bucket, Key):
         assert Bucket == _BUCKET
@@ -565,6 +582,32 @@ def test_overlapping_runs_after_a_lease_takeover_keep_every_published_object(oec
     assert published.object in s3.objects
 
 
+def test_prune_that_takes_over_a_stalled_refresh_keeps_the_object_it_reuses(oecd):
+    # The refresh downloads crs bytes whose object the bucket has held,
+    # unnamed, for a month. It stalls past its lease's expiry, and a prune
+    # takes the lease over before the refresh publishes.
+    oecd.files["crs"].body = _zip(b"crs v1")
+    s3 = FakeS3()
+    reused = _entry("crs", _zip(b"crs v1"), token='"crs-1"')
+    s3.write_manifest({})
+    s3.objects[reused.object] = _zip(b"crs v1")
+    s3.meta[reused.object] = {"ContentType": "application/zip", "Metadata": {"a": "b"}}
+
+    def prune():
+        s3.on_upload = None
+        s3.write_lease(expires_at=_T0)
+        _prune(s3, "crs")
+
+    s3.on_upload = prune
+
+    with pytest.raises(refresher.RefreshConflictError):
+        _run(s3, "crs", "dac1")
+
+    assert reused.object in s3.objects
+    assert s3.meta[reused.object]["Metadata"] == {"a": "b"}
+    assert s3.manifest().files == {}
+
+
 def test_moved_url_replaces_the_old_entry_and_keeps_its_object(oecd):
     s3 = FakeS3()
     retired = _url("dac1-old")
@@ -768,13 +811,16 @@ def test_lease_left_by_a_run_killed_at_the_job_timeout_expires_before_the_laptop
     assert s3.lease().released
 
 
-def test_stale_release_leaves_a_newer_lease_in_place(oecd):
+def test_lost_lease_refuses_publish_and_leaves_the_newer_lease(oecd):
     s3 = FakeS3()
+    s3.write_manifest({})
     # Another run takes the lease over mid-run, as if this run's had expired.
     s3.on_upload = lambda: s3.write_lease(owner="newer")
 
-    assert _run(s3, "dac1") == []
+    with pytest.raises(refresher.RefreshConflictError):
+        _run(s3, "dac1")
 
+    assert s3.manifest().files == {}
     lease = s3.lease()
     assert lease.owner == "newer"
     assert not lease.released
