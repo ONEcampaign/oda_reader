@@ -1,0 +1,28 @@
+{
+  "displayName": "oda-mirror-refresh manual refresh needed",
+  "documentation": {
+    "mimeType": "text/markdown",
+    "subject": "OECD released new data: please run mirror/manual-refresh.sh",
+    "content": "# OECD released new data the mirror could not download\n\nOECD released new data for ${log.extracted_label.datasets}. The automated job that copies OECD's files to `bulk.developmentfinance.org` runs every hour and retries each time, and OECD's file server has blocked it for at least 4 hours. Please download it from your computer:\n\n1. If you have not done this before, follow [Before the first run](https://github.com/ONEcampaign/oda_reader/blob/main/mirror/README.md#before-the-first-run): clone the repository, install uv and the Google Cloud CLI, and ask a maintainer to add you to `dfo-mirror-refreshers@one.org`.\n2. Log in with `gcloud auth login`.\n3. From the root of the repository, run:\n\n   ```\n   git switch main && git pull\n   mirror/manual-refresh.sh\n   ```\n\nIf the script says OECD has not published the new files yet, try again in a few hours. OECD can update the release before the files.\n\nThe job keeps retrying every hour. While it still cannot download the new data, this email repeats at most once every 6 hours.\n\nRunbook: https://github.com/ONEcampaign/oda_reader/blob/main/mirror/README.md#manual-refresh\n"
+  },
+  "combiner": "OR",
+  "conditions": [
+    {
+      "displayName": "oda_mirror_manual_refresh_needed line from oda-mirror-refresh",
+      "conditionMatchedLog": {
+        "filter": "resource.type=\"cloud_run_job\" AND resource.labels.job_name=\"oda-mirror-refresh\" AND jsonPayload.event=\"oda_mirror_manual_refresh_needed\"",
+        "labelExtractors": {
+          "datasets": "EXTRACT(jsonPayload.datasets)"
+        }
+      }
+    }
+  ],
+  "alertStrategy": {
+    "notificationRateLimit": {
+      "period": "21600s"
+    },
+    "autoClose": "7200s"
+  },
+  "enabled": true,
+  "notificationChannels": []
+}

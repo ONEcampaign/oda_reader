@@ -18,12 +18,16 @@
 #     bucket, and run oda-mirror-ingest without overrides and wait for it; skipped with a
 #     warning while MANUAL_REFRESH_GROUP is empty;
 #   - service account oda-mirror-scheduler, with run.invoker on the job;
-#   - Cloud Scheduler job oda-mirror-refresh-daily, which runs the job at 05:30 UTC;
+#   - Cloud Scheduler job oda-mirror-refresh-daily, which runs the job hourly, on the hour;
 #   - log-based counter metric oda_mirror_current, counting the JSON line either job
 #     prints when it publishes the manifest with every dataset holding OECD's current
 #     release;
 #   - the alert policy in policy-not-succeeding.json, matched to an existing policy by
-#     displayName;
+#     displayName, emailing dfo-alerts@one.org;
+#   - an email notification channel to MANUAL_REFRESH_GROUP, matched by display name,
+#     and the alert policy in policy-manual-refresh-needed.json, sent to that channel,
+#     which emails the group when the job cannot download a new OECD release; both
+#     skipped with the warning above while MANUAL_REFRESH_GROUP is empty;
 #   - one execution of the job, without waiting for it.
 # Running it again updates each resource in place.
 #
@@ -45,8 +49,11 @@ JOB="oda-mirror-refresh"
 # Runs only --ingest-staged, for mirror/manual-refresh.sh. Must match INGEST_JOB there
 # and the job names in policy-not-succeeding.json.
 INGEST_JOB="oda-mirror-ingest"
+# The name predates the hourly schedule; it stays, since commands and alerts name it.
 SCHEDULER_JOB="oda-mirror-refresh-daily"
-SCHEDULE="30 5 * * *"
+# Hourly, so the job picks up a release within the hour. A run with every dataset
+# current reads six content constraints and sends nothing to OECD's file server.
+SCHEDULE="0 * * * *"
 RUNNER_SA_NAME="oda-mirror-refresher"
 SCHEDULER_SA_NAME="oda-mirror-scheduler"
 BUILDER_SA_NAME="oda-mirror-builder"
@@ -61,8 +68,10 @@ CURRENT_METRIC="oda_mirror_current"
 # mirror/manual-refresh.sh stages in. The job reads it from ODA_MIRROR_STAGING_BUCKET.
 STAGING_BUCKET_NAME="$PROJECT-oda-mirror-staging"
 # The Google group whose members may run mirror/manual-refresh.sh, as group@domain.
-# While empty, the script grants the group nothing and prints a warning.
+# The "manual refresh needed" alert emails it. While empty, the script grants the
+# group nothing, creates neither the channel nor that alert, and prints a warning.
 MANUAL_REFRESH_GROUP="dfo-mirror-refreshers@one.org"
+MANUAL_REFRESH_CHANNEL_NAME="oda-mirror manual refresh group"
 
 RUNNER_SA="$RUNNER_SA_NAME@$PROJECT.iam.gserviceaccount.com"
 SCHEDULER_SA="$SCHEDULER_SA_NAME@$PROJECT.iam.gserviceaccount.com"
@@ -81,7 +90,7 @@ for arg in "$@"; do
     --dry-run) dry_run=1 ;;
     --allow-unclean) allow_unclean=1 ;;
     -h | --help)
-      sed -n '2,39p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,43p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -289,7 +298,8 @@ run "${G[@]}" run jobs deploy "$INGEST_JOB" "${job_flags[@]}" --args=--ingest-st
 # role with run.executions.get.
 if [ -z "$MANUAL_REFRESH_GROUP" ]; then
   echo "WARNING: MANUAL_REFRESH_GROUP is empty, so no one can run mirror/manual-refresh.sh" \
-    "except accounts that already hold these roles. Set it in $0 and rerun." >&2
+    "except accounts that already hold these roles, and no one is emailed when it is" \
+    "needed. Set it in $0 and rerun." >&2
 else
   for role in roles/storage.objectCreator roles/storage.objectViewer; do
     run "${G[@]}" storage buckets add-iam-policy-binding "$STAGING_BUCKET" \
@@ -310,6 +320,7 @@ run "${G[@]}" run jobs add-iam-policy-binding "$JOB" \
 scheduler_flags=(
   --location "$REGION"
   --schedule "$SCHEDULE"
+  --description "Runs Cloud Run job $JOB hourly, on the hour"
   --time-zone UTC
   --uri "$RUN_URI"
   --http-method POST
@@ -337,25 +348,90 @@ else
   run "${G[@]}" logging metrics create "$CURRENT_METRIC" "${metric_flags[@]}"
 fi
 
-# --- Alert policy ---------------------------------------------------------
+# --- Alert policies -------------------------------------------------------
 
-policy_file="$here/policy-not-succeeding.json"
-display_name="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["displayName"])' "$policy_file")"
-filter="displayName=\"$display_name\""
-if [ "$dry_run" -eq 1 ]; then
-  probe "${G[@]}" monitoring policies list --filter "$filter" --format 'value(name)' || true
-  existing=""
-else
-  existing="$("${G[@]}" monitoring policies list --filter "$filter" --format 'value(name)')"
-fi
-matches="$(printf '%s' "$existing" | grep -c . || true)"
-if [ "$matches" -gt 1 ]; then
-  echo "$matches alert policies are named '$display_name'; delete the extras and rerun." >&2
-  exit 1
-elif [ "$matches" -eq 1 ]; then
-  run "${G[@]}" monitoring policies update "$existing" --policy-from-file "$policy_file"
-else
-  run "${G[@]}" monitoring policies create --policy-from-file "$policy_file"
+# Create or update the policy in $2, matched by the displayName in $1.
+ensure_policy() {
+  local source_file="$1" policy_file="$2" display_name filter existing matches
+  display_name="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["displayName"])' "$source_file")"
+  filter="displayName=\"$display_name\""
+  if [ "$dry_run" -eq 1 ]; then
+    probe "${G[@]}" monitoring policies list --filter "$filter" --format 'value(name)' || true
+    existing=""
+  else
+    existing="$("${G[@]}" monitoring policies list --filter "$filter" --format 'value(name)')"
+  fi
+  matches="$(printf '%s' "$existing" | grep -c . || true)"
+  if [ "$matches" -gt 1 ]; then
+    echo "$matches alert policies are named '$display_name'; delete the extras and rerun." >&2
+    exit 1
+  elif [ "$matches" -eq 1 ]; then
+    run "${G[@]}" monitoring policies update "$existing" --policy-from-file "$policy_file"
+  else
+    run "${G[@]}" monitoring policies create --policy-from-file "$policy_file"
+  fi
+}
+
+# Emails dfo-alerts@one.org, the channel the file names.
+ensure_policy "$here/policy-not-succeeding.json" "$here/policy-not-succeeding.json"
+
+# Emails the manual refresh group, so a colleague runs mirror/manual-refresh.sh.
+if [ -n "$MANUAL_REFRESH_GROUP" ]; then
+  channel_filter="displayName=\"$MANUAL_REFRESH_CHANNEL_NAME\""
+  if [ "$dry_run" -eq 1 ]; then
+    probe "${G[@]}" beta monitoring channels list --filter "$channel_filter" --format 'value(name)' || true
+    channel=""
+  else
+    channel="$("${G[@]}" beta monitoring channels list --filter "$channel_filter" --format 'value(name)')"
+  fi
+  channel_matches="$(printf '%s' "$channel" | grep -c . || true)"
+  if [ "$channel_matches" -gt 1 ]; then
+    echo "$channel_matches notification channels are named '$MANUAL_REFRESH_CHANNEL_NAME';" \
+      "delete the extras and rerun." >&2
+    exit 1
+  elif [ "$channel_matches" -eq 1 ]; then
+    run "${G[@]}" beta monitoring channels update "$channel" \
+      --update-channel-labels "email_address=$MANUAL_REFRESH_GROUP"
+  else
+    channel_flags=(
+      --display-name "$MANUAL_REFRESH_CHANNEL_NAME"
+      --description "Members of $MANUAL_REFRESH_GROUP, who run mirror/manual-refresh.sh"
+      --type email
+      --channel-labels "email_address=$MANUAL_REFRESH_GROUP"
+      --format 'value(name)'
+    )
+    if [ "$dry_run" -eq 1 ]; then
+      run "${G[@]}" beta monitoring channels create "${channel_flags[@]}"
+    else
+      printf '+'
+      printf ' %q' "${G[@]}" beta monitoring channels create "${channel_flags[@]}"
+      printf '\n'
+      channel="$("${G[@]}" beta monitoring channels create "${channel_flags[@]}")"
+    fi
+  fi
+  if [ "$dry_run" -eq 1 ]; then
+    # The channel's id is known only once it exists.
+    channel="projects/$PROJECT/notificationChannels/CHANNEL_ID"
+  elif [ -z "$channel" ]; then
+    echo "Could not find or create the notification channel" \
+      "'$MANUAL_REFRESH_CHANNEL_NAME'." >&2
+    exit 1
+  fi
+  # The policy file lists no channel; the copy deployed names this one.
+  manual_policy="$stage/policy-manual-refresh-needed.json"
+  python3 - "$here/policy-manual-refresh-needed.json" "$manual_policy" "$channel" <<'PY'
+import json
+import sys
+
+source, target, channel = sys.argv[1:]
+with open(source) as f:
+    policy = json.load(f)
+policy["notificationChannels"] = [channel]
+with open(target, "w") as f:
+    json.dump(policy, f, indent=2)
+PY
+  echo "  (policy-manual-refresh-needed.json, sent to $channel)"
+  ensure_policy "$here/policy-manual-refresh-needed.json" "$manual_policy"
 fi
 
 # --- First execution ------------------------------------------------------
