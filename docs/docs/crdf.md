@@ -85,4 +85,4 @@ download_crdf_file("Imputed_multilateral_shares.xlsx", "./data/")
 
 ## Caching
 
-Workbooks are cached in the [bulk file cache](caching.md#bulk-file-cache) beside the other bulk files. Each call asks the host for the file's ETag, or its `Last-Modified` date when it sends no ETag, with a one-byte request, and downloads the file again only when that value has changed or the copy is older than 90 days. When the request fails, the cached copy is read and keeps the `file_version` recorded with it. The folder listing is fetched fresh on every call.
+Workbooks are cached in the [bulk file cache](getting-started.md#cache) beside the other bulk files. Each call asks the host for the file's ETag, or its `Last-Modified` date when it sends no ETag, with a one-byte request, and downloads the file again only when that value has changed or the copy is older than 90 days. When the request fails, the cached copy is read and keeps the `file_version` recorded with it. The folder listing is fetched fresh on every call.

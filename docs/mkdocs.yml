@@ -3,16 +3,9 @@ site_description: Python package for accessing OECD DAC data
 
 nav:
   - Home: index.md
-  - Why ODA Reader: why-oda-reader.md
   - Getting Started: getting-started.md
   - Datasets Overview: datasets.md
   - Filtering Data: filtering.md
   - Bulk Downloads: bulk-downloads.md
   - Climate Finance (CRDF): crdf.md
-  - Caching & Performance: caching.md
-  - Schema Translation: schema-translation.md
   - Codelists: codelists.md
-  - Codelists Reference: codelists-reference.md
-  - Codelist ID Reference: codelist-ids.md
-  - Advanced Topics: advanced.md
-  - Changelog: changelog.md

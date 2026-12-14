@@ -357,4 +357,4 @@ multisystem_filters = get_available_filters("multisystem")
 
 - **[Filtering Data](filtering.md)** - Build complex queries with multiple dimensions
 - **[Bulk Downloads](bulk-downloads.md)** - Download full CRS, Multisystem, or AidData efficiently
-- **[Schema Translation](schema-translation.md)** - Understand API vs. .Stat schema codes
+- **[Schema modules](https://github.com/ONEcampaign/oda_reader/blob/main/src/oda_reader/schemas)** - The API and .Stat code mappings

@@ -238,7 +238,7 @@ print(data['aidtype_code'].unique())  # See all measure codes
 1. **Use trial and error**: Download a small query and examine column values
 
 **Note**: Codes differ between API schema and .Stat schema. When making API calls, you must use the
-API schema. However by default, ODA Reader returns .Stat codes. See [Schema Translation](schema-translation.md) for details.
+API schema. However by default, ODA Reader returns .Stat codes. The mappings are in the [schema modules](https://github.com/ONEcampaign/oda_reader/blob/main/src/oda_reader/schemas).
 
 ## Empty filters
 
@@ -309,5 +309,5 @@ french_education = download_crs(
 ## Next steps
 
 - **[Bulk Downloads](bulk-downloads.md)** - Download large datasets efficiently
-- **[Schema Translation](schema-translation.md)** - Understand filter code differences between schemas
+- **[Schema modules](https://github.com/ONEcampaign/oda_reader/blob/main/src/oda_reader/schemas)** - The filter code mappings between schemas
 - **[Datasets Overview](datasets.md)** - Learn which dimensions each dataset offers

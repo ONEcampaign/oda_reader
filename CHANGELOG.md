@@ -236,7 +236,8 @@
 - **Every package message goes through a logger under `oda_reader`.** Each module logs with
   `logging.getLogger(__name__)`, sets no handler or level, and propagates to the application's
   logging. The package's messages used to be split between the `oda_importer` and `oda_reader`
-  loggers. `docs/docs/advanced.md` documents how to turn the logging up or down.
+  loggers. [`advanced.md` in v1.13.0](https://github.com/ONEcampaign/oda_reader/blob/v1.13.0/docs/docs/advanced.md)
+  documents how to turn the logging up or down.
 
 - **The `oda_importer` logger name is deprecated and removed in 2.0.** Setting a level on it or
   adding a handler (including with `propagate = False`) still applies to the package's messages
@@ -544,7 +545,7 @@
   importable from `oda_reader` directly. Only codelists `"5"` (providers) and `"13"` (recipients)
   are supported; see the [Codelists docs](https://github.com/ONEcampaign/oda_reader/blob/main/docs/docs/codelists.md)
   for the row grain and the reconcile workflow, and the
-  [Codelists Reference](https://github.com/ONEcampaign/oda_reader/blob/main/docs/docs/codelists-reference.md)
+  [Codelists Reference](https://github.com/ONEcampaign/oda_reader/blob/v1.7.0/docs/docs/codelists-reference.md)
   for the frame contract and the exception hierarchy.
   **Documented-provisional** until the earlier of a future `1.x` release or **2026-12-31**:
   breaking changes to the frame's shape are still possible during this window and will be
@@ -557,7 +558,7 @@
   scoped to the codelists actually requested, a code that reappears is a change rather than a new
   addition, and `previous` is coerced to the frame's contract dtypes on entry so a DuckDB
   `.df()` result works without manual casting. `Reconciliation.table`, `.added`, `.retired` and
-  `.changed` are documented in the [Codelists docs](https://github.com/ONEcampaign/oda_reader/blob/main/docs/docs/codelists-reference.md#reconcile).
+  `.changed` are documented in the [Codelists docs](https://github.com/ONEcampaign/oda_reader/blob/v1.7.0/docs/docs/codelists-reference.md#reconcile).
   `reconcile` supports the area contract only; it raises `CodelistValidationError` on a
   category- or agency-contract snapshot rather than silently mis-keying it.
 - Adds `fetch_code_categories()` / `parse_code_categories()` to `oda_reader.codelists`, the
@@ -571,7 +572,7 @@
   modality) carry the same code with a different meaning under CRS versus TOSSD reporting.
   `codelist_ids` has no default, unlike `fetch_codelists` — there's no sensible default across 23
   codelists, and defaulting to all of them would make a ~900 KB fetch the accidental behaviour of
-  a bare call. See the [category contract docs](https://github.com/ONEcampaign/oda_reader/blob/main/docs/docs/codelists-reference.md#category-codelists)
+  a bare call. See the [category contract docs](https://github.com/ONEcampaign/oda_reader/blob/v1.7.0/docs/docs/codelists-reference.md#category-codelists)
   for the frame contract, the five-column key, `parent_code` (the CRS sector hierarchy) and
   `dac_reference` (opaque provenance text, not a controlled vocabulary). Ships under the same
   **documented-provisional** window as the area contract.
@@ -621,7 +622,7 @@
   pipeline can validate ids or reconciliation columns against the same constants the library uses
   internally instead of hardcoding them.
 - Every supported codelist id is now named, not just numbered. Public docstrings and the
-  [Codelists docs](https://github.com/ONEcampaign/oda_reader/blob/main/docs/docs/codelists-reference.md#fetch_code_categories)
+  [Codelists docs](https://github.com/ONEcampaign/oda_reader/blob/v1.7.0/docs/docs/codelists-reference.md#fetch_code_categories)
   list all 23 category ids by OECD's own dropdown label, the area contract's `"5"` (Provider) and
   `"13"` (Recipient) are named explicitly, and the
   [Codelist ID Reference](https://github.com/ONEcampaign/oda_reader/blob/main/docs/docs/codelist-ids.md)
