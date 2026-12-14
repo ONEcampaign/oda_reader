@@ -1125,7 +1125,12 @@ def test_new_release_with_a_new_file_is_downloaded_and_confirmed(oecd, capsys):
         ("version request", refresher.MANUAL_REFRESH_AFTER - timedelta(seconds=1)),
         ("download", refresher.MANUAL_REFRESH_AFTER),
     ],
-    ids=["probe, first read", "download, first read", "probe, 4h - 1s", "download, 4h"],
+    ids=[
+        "probe, first read",
+        "download, first read",
+        "probe, threshold - 1s",
+        "download, threshold",
+    ],
 )
 def test_new_release_the_file_server_refuses_fails_naming_the_release(
     oecd, gcloud, monkeypatch, capsys, caplog, refused, waited
@@ -1158,7 +1163,7 @@ def test_new_release_the_file_server_refuses_fails_naming_the_release(
     # The message names the release and the manual refresh.
     for fact in (_CURRENT.valid_from, f"refused the {refused}", "manual-refresh.sh"):
         assert fact in caplog.text
-    # The job asks colleagues only once it has been refused for four hours.
+    # The job asks colleagues only once it has been refused for MANUAL_REFRESH_AFTER.
     lines = _lines(capsys)
     if waited is None or waited < refresher.MANUAL_REFRESH_AFTER:
         assert lines == []

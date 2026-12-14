@@ -214,8 +214,10 @@ CURRENT_EVENT = "oda_mirror_current"
 # mirror/cloudrun/policy-manual-refresh-needed.json matches on it.
 MANUAL_REFRESH_EVENT = "oda_mirror_manual_refresh_needed"
 # How long after the refresher first read a release it keeps retrying on its
-# own before the line above asks for a manual refresh.
-MANUAL_REFRESH_AFTER = timedelta(hours=4)
+# own before the line above asks for a manual refresh. With hourly runs, the
+# second refused run, about an hour after the first, prints the line; 50
+# minutes leaves room for runs that start a few seconds early.
+MANUAL_REFRESH_AFTER = timedelta(minutes=50)
 # Cloudflare in front of OECD's file server often challenges one request from
 # Cloud Run and serves the same request a few seconds later. A refresh retries
 # a refused version request, or a download refused with a challenge or a 403,
