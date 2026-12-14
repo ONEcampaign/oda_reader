@@ -4,7 +4,11 @@
 # Creates or updates, in order:
 #   - the APIs the job needs;
 #   - service account oda-mirror-refresher, with secretAccessor on the two R2 secrets;
-#   - Cloud Run job oda-mirror-refresh, built by Cloud Build from mirror/cloudrun/Dockerfile;
+#   - service account oda-mirror-builder, which Cloud Build runs as, with log writing, push
+#     to Artifact Registry repository cloud-run-source-deploy, and read on the source bucket;
+#   - the refresher image, built by Cloud Build from mirror/cloudrun/Dockerfile and tagged
+#     with the commit;
+#   - Cloud Run job oda-mirror-refresh, running that image;
 #   - service account oda-mirror-scheduler, with run.invoker on the job;
 #   - Cloud Scheduler job oda-mirror-refresh-daily, which runs the job at 05:30 UTC;
 #   - log-based counter metric oda_mirror_manifest_published, counting the JSON line
@@ -31,6 +35,8 @@ SCHEDULER_JOB="oda-mirror-refresh-daily"
 SCHEDULE="30 5 * * *"
 RUNNER_SA_NAME="oda-mirror-refresher"
 SCHEDULER_SA_NAME="oda-mirror-scheduler"
+BUILDER_SA_NAME="oda-mirror-builder"
+IMAGE_REPO="cloud-run-source-deploy"
 SECRET_ACCESS_KEY_ID="oda-mirror-r2-access-key-id"
 SECRET_SECRET_ACCESS_KEY="oda-mirror-r2-secret-access-key"
 R2_ACCOUNT_ID="8b994c58b2ba94f032bbe3bc3fd97d52"
@@ -40,6 +46,8 @@ PUBLISHED_METRIC="oda_mirror_manifest_published"
 
 RUNNER_SA="$RUNNER_SA_NAME@$PROJECT.iam.gserviceaccount.com"
 SCHEDULER_SA="$SCHEDULER_SA_NAME@$PROJECT.iam.gserviceaccount.com"
+BUILDER_SA="$BUILDER_SA_NAME@$PROJECT.iam.gserviceaccount.com"
+BUILD_BUCKET="gs://${PROJECT}_cloudbuild"
 RUN_URI="https://run.googleapis.com/v2/projects/$PROJECT/locations/$REGION/jobs/$JOB:run"
 
 # The files the image needs, relative to the repository root.
@@ -52,7 +60,7 @@ for arg in "$@"; do
     --dry-run) dry_run=1 ;;
     --allow-unclean) allow_unclean=1 ;;
     -h | --help)
-      sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -148,6 +156,10 @@ ensure_service_account() {
   local name="$1" display="$2"
   if ! probe "${G[@]}" iam service-accounts describe "$name@$PROJECT.iam.gserviceaccount.com"; then
     run "${G[@]}" iam service-accounts create "$name" --display-name "$display"
+    # A new account can be refused in IAM bindings for a short time after it is created.
+    if [ "$dry_run" -eq 0 ]; then
+      sleep 30
+    fi
   fi
 }
 
@@ -170,13 +182,44 @@ for secret in "$SECRET_ACCESS_KEY_ID" "$SECRET_SECRET_ACCESS_KEY"; do
     --condition None
 done
 
+# --- Image ----------------------------------------------------------------
+
+# Cloud Build runs as its own account because this project refuses the default
+# compute service account read access to the uploaded build source.
+ensure_service_account "$BUILDER_SA_NAME" "Cloud Build for Cloud Run job $JOB"
+if ! probe "${G[@]}" artifacts repositories describe "$IMAGE_REPO" --location "$REGION"; then
+  run "${G[@]}" artifacts repositories create "$IMAGE_REPO" --location "$REGION" \
+    --repository-format docker
+fi
+run "${G[@]}" projects add-iam-policy-binding "$PROJECT" \
+  --member "serviceAccount:$BUILDER_SA" --role roles/logging.logWriter \
+  --condition None --format none
+run "${G[@]}" artifacts repositories add-iam-policy-binding "$IMAGE_REPO" \
+  --location "$REGION" --member "serviceAccount:$BUILDER_SA" \
+  --role roles/artifactregistry.writer --format none
+run gcloud storage buckets add-iam-policy-binding "$BUILD_BUCKET" \
+  --member "serviceAccount:$BUILDER_SA" --role roles/storage.objectViewer --format none
+
+if [ "$allow_unclean" -eq 0 ]; then
+  image_tag="$(git rev-parse HEAD)"
+else
+  image_tag="unclean-$(git rev-parse --short HEAD)-$(date -u +%Y%m%dT%H%M%SZ)"
+fi
+IMAGE="$REGION-docker.pkg.dev/$PROJECT/$IMAGE_REPO/$JOB:$image_tag"
+run "${G[@]}" builds submit "$stage" \
+  --region "$REGION" \
+  --config "$here/cloudbuild.yaml" \
+  --substitutions "_IMAGE=$IMAGE" \
+  --service-account "projects/$PROJECT/serviceAccounts/$BUILDER_SA" \
+  --gcs-source-staging-dir "$BUILD_BUCKET/source"
+
 # --- Cloud Run job --------------------------------------------------------
 
 # Cloud Run keeps temporary files in memory, and the CRS file is 1.18 GB.
 # --max-retries 0 so a challenged run shows as one failed execution.
 run "${G[@]}" run jobs deploy "$JOB" \
   --region "$REGION" \
-  --source "$stage" \
+  --image "$IMAGE" \
   --service-account "$RUNNER_SA" \
   --memory 4Gi \
   --cpu 2 \
