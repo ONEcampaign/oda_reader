@@ -59,13 +59,20 @@ first run that read it. The script refreshes the other
 datasets, writes the manifest, and exits 1. A run that publishes the manifest
 with every dataset current prints one JSON line to standard output whose
 ``event`` is ``oda_mirror_current``. The Cloud Run alert
-``oda-mirror-refresh mirror not confirmed current`` counts these lines. A run
-that publishes the manifest after OECD's file server refused it the probe or
-the download of a release the mirror has not confirmed prints one JSON line
-whose ``event`` is ``oda_mirror_manual_refresh_needed`` and whose ``datasets``
-names each such dataset with the release's version, as ``"crs 1.8, dac1
-1.9"``. The alert ``oda-mirror-refresh manual refresh needed`` matches it and
-emails the manual refresh group.
+``oda-mirror-refresh mirror not confirmed current`` counts these lines.
+
+OECD's file server often refuses one request from Cloud Run and serves the
+same request seconds later. A refresh retries a refused probe or download up
+to `REFUSAL_RETRIES` more times, about `REFUSAL_RETRY_DELAY` apart, within a
+run-wide budget of `REFUSAL_RETRY_BUDGET`. A dataset refused on every attempt
+fails, and later runs try again. Once the refresher first read the refused
+release `MANUAL_REFRESH_AFTER` or more before, a run that publishes the
+manifest prints one JSON line whose ``event`` is
+``oda_mirror_manual_refresh_needed`` and whose ``datasets`` names each such
+dataset with the release's version, as ``"crs 1.8, dac1 1.9"``. A refused
+dataset the mirror holds no file for counts at once. The alert
+``oda-mirror-refresh manual refresh needed`` matches the line and emails the
+manual refresh group.
 
 The current manifest is read through the S3 API, so a run works while the
 Worker serving the public URL is down.
@@ -83,9 +90,10 @@ named by its own hash. Both carry custom metadata: OECD's URL, the token and
 its kind, Last-Modified, the release the stage read, and ``staged-at``, the
 stage's clock just before it asked OECD's file server. An unchanged token for
 a release the manifest does not confirm and that was first seen less than
-`RELEASE_GRACE` ago stages nothing, since an ingest would not confirm it: the
-stage logs that OECD has not served the new file yet and exits `EXIT_WAITING`
-when no other dataset was staged.
+`RELEASE_GRACE` ago still stages a confirmation, which an ingest records with
+the release's first sighting and without confirming it. The stage logs that
+OECD has not served the new file yet and exits `EXIT_WAITING` when it staged
+nothing else.
 
 ``--ingest-staged`` then runs in the Cloud Run job ``oda-mirror-ingest``,
 which alone with the daily job holds the R2 credentials. Under the lease it lists each dataset's staged objects, newest
@@ -134,11 +142,13 @@ import hashlib
 import json
 import logging
 import os
+import random
 import re
 import socket
 import subprocess
 import sys
 import tempfile
+import time
 import typing
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -202,6 +212,19 @@ CURRENT_EVENT = "oda_mirror_current"
 # it a release the mirror has not confirmed. The alert policy in
 # mirror/cloudrun/policy-manual-refresh-needed.json matches on it.
 MANUAL_REFRESH_EVENT = "oda_mirror_manual_refresh_needed"
+# How long after the refresher first read a release it keeps retrying on its
+# own before the line above asks for a manual refresh.
+MANUAL_REFRESH_AFTER = timedelta(hours=4)
+# Cloudflare in front of OECD's file server often challenges one request from
+# Cloud Run and serves the same request a few seconds later. A refresh retries
+# a refused version request or download up to REFUSAL_RETRIES more times,
+# REFUSAL_RETRY_DELAY apart plus up to REFUSAL_RETRY_JITTER, and spends at
+# most REFUSAL_RETRY_BUDGET waiting across the run. After that a refusal
+# fails its dataset at once.
+REFUSAL_RETRIES = 4
+REFUSAL_RETRY_DELAY = timedelta(seconds=20)
+REFUSAL_RETRY_JITTER = timedelta(seconds=3)
+REFUSAL_RETRY_BUDGET = timedelta(minutes=10)
 # How long after the refresher first reads a release it keeps waiting for
 # OECD's file server to serve a new file. Bulk files appear within hours of
 # the API release, before or after it.
@@ -235,8 +258,8 @@ DEFAULT_STAGING_BUCKET = "prod-fin-observatory-oda-mirror-staging"
 STAGING_BUCKET_ENV_VAR = "ODA_MIRROR_STAGING_BUCKET"
 # The exit codes of --stage besides 0 (every dataset that needed it staged) and
 # 1 (nothing staged, something failed). mirror/manual-refresh.sh branches on
-# them. EXIT_WAITING: nothing staged and nothing failed, but OECD published a
-# release whose file its file server does not serve yet.
+# them. EXIT_WAITING: nothing failed, and everything staged is a confirmation
+# for a release whose new file OECD's file server may not serve yet.
 EXIT_NOTHING_TO_STAGE = 3
 EXIT_PARTLY_STAGED = 4
 EXIT_WAITING = 5
@@ -260,16 +283,25 @@ class RefreshError(Exception):
 class FileServerRefusedError(RefreshError):
     """OECD's file server refused a release the mirror has not confirmed.
 
-    A refresh cannot fix this from where it runs, so it asks for a manual
-    refresh.
+    A refresh retries on later runs, and asks for a manual refresh once the
+    release was first read `MANUAL_REFRESH_AFTER` or more before.
 
     Attributes:
         dataset: The `BULK_DATASETS` name.
         release: OECD's release the mirror lacks.
+        waited: How long before the refusal the refresher first read
+            *release*, or None when the mirror holds no file for the dataset
+            and so keeps no record of it.
     """
 
     def __init__(
-        self, *, dataset: str, release: "_Release", request: str, url: str
+        self,
+        *,
+        dataset: str,
+        release: "_Release",
+        request: str,
+        url: str,
+        waited: timedelta | None,
     ) -> None:
         super().__init__(
             f"OECD published {dataset} release {release}, which the mirror has "
@@ -279,6 +311,7 @@ class FileServerRefusedError(RefreshError):
         )
         self.dataset = dataset
         self.release = release
+        self.waited = waited
 
 
 class StagedObjectRejectedError(Exception):
@@ -294,6 +327,38 @@ class StagedObjectSupersededError(Exception):
 
 class RefreshConflictError(Exception):
     """Another run holds the lease or changed the manifest during this run."""
+
+
+def _sleep(seconds: float) -> None:
+    """Wait *seconds*. Tests replace it."""
+    time.sleep(seconds)
+
+
+@dataclasses.dataclass(slots=True)
+class _RefusalRetries:
+    """What is left of one run's `REFUSAL_RETRY_BUDGET`, in seconds."""
+
+    remaining: float
+
+    def wait(self, dataset: str, request: str, attempt: int) -> bool:
+        """Wait before retry *attempt* of a refused *request*, if allowed.
+
+        Returns:
+            True after waiting, False when *attempt* is past
+            `REFUSAL_RETRIES` or the wait would overrun the budget.
+        """
+        delay = REFUSAL_RETRY_DELAY.total_seconds() + random.uniform(
+            0, REFUSAL_RETRY_JITTER.total_seconds()
+        )
+        if attempt > REFUSAL_RETRIES or delay > self.remaining:
+            return False
+        self.remaining -= delay
+        logger.info(
+            f"{dataset}: OECD's file server refused the {request}; retry "
+            f"{attempt} of {REFUSAL_RETRIES} in {delay:.0f} s."
+        )
+        _sleep(delay)
+        return True
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -702,6 +767,7 @@ def _refresh(
     failed: list[str] = []
     confirmed: dict[str, _Release] = {}
     refused: dict[str, _Release] = {}
+    retries = _RefusalRetries(remaining=REFUSAL_RETRY_BUDGET.total_seconds())
 
     for dataset in datasets:
         try:
@@ -712,6 +778,7 @@ def _refresh(
                 files=files,
                 records=records,
                 dry_run=dry_run,
+                retries=retries,
             )
         except Exception as e:
             # One dataset's failure does not stop the others. The run still
@@ -719,7 +786,15 @@ def _refresh(
             logger.exception(f"{dataset}: refresh failed; its entry is unchanged.")
             failed.append(dataset)
             if isinstance(e, FileServerRefusedError):
-                refused[dataset] = e.release
+                if e.waited is None or e.waited >= MANUAL_REFRESH_AFTER:
+                    refused[dataset] = e.release
+                else:
+                    logger.warning(
+                        f"{dataset}: the refresher first read release "
+                        f"{e.release.version} {e.waited.total_seconds() / 3600:.1f} hours ago; "
+                        "it will retry on "
+                        "the next run before asking for a manual refresh."
+                    )
             continue
         if release is not None:
             confirmed[dataset] = release
@@ -858,8 +933,11 @@ def _refresh_dataset(
     files: dict[str, MirrorFile],
     records: dict[str, _ReleaseRecord],
     dry_run: bool,
+    retries: _RefusalRetries,
 ) -> _Release | None:
     """Bring *dataset*'s entry in *files* and *records* up to date with OECD, in place.
+
+    A refused version request or download is retried while *retries* allows.
 
     Returns:
         OECD's current release of *dataset* when the mirror's copy is
@@ -869,7 +947,7 @@ def _refresh_dataset(
 
     Raises:
         FileServerRefusedError: If OECD's file server refuses the version
-            request or the download.
+            request or the download on every attempt.
         RefreshError: If the SDMX API does not return the dataset's release,
             OECD's file server answers without a version token, or the bucket
             does not hold the entry's object at the downloaded size.
@@ -897,15 +975,27 @@ def _refresh_dataset(
     record = records.get(url) if current is not None else None
 
     first_seen = _first_seen(release, record=record, entry=current, now=now)
-    probe = _probe_bulk_file(url)
-    probed = probe.token
-    if probe.refused:
+
+    def refused(request: str) -> FileServerRefusedError:
         _record_refused_release(
             url, entry=current, records=records, release=release, first_seen=first_seen
         )
-        raise FileServerRefusedError(
-            dataset=dataset, release=release, request="version request", url=url
+        return FileServerRefusedError(
+            dataset=dataset,
+            release=release,
+            request=request,
+            url=url,
+            waited=None if current is None else now - first_seen,
         )
+
+    probe = _probe_bulk_file(url)
+    attempt = 1
+    while probe.refused and retries.wait(dataset, "version request", attempt):
+        attempt += 1
+        probe = _probe_bulk_file(url)
+    probed = probe.token
+    if probe.refused:
+        raise refused("version request")
     if probed is None:
         raise RefreshError(f"OECD sent no version token for {url}.")
 
@@ -938,21 +1028,17 @@ def _refresh_dataset(
     extension = _extension(url)
     with tempfile.TemporaryDirectory(prefix="oda-mirror-") as tmp:
         path = Path(tmp) / f"download{extension}"
-        try:
-            delivery = _stream_to_file(url, _DOWNLOAD_HEADERS, path)
-        except BulkDownloadHTTPError as e:
-            if not _refused(e):
-                raise
-            _record_refused_release(
-                url,
-                entry=current,
-                records=records,
-                release=release,
-                first_seen=first_seen,
-            )
-            raise FileServerRefusedError(
-                dataset=dataset, release=release, request="download", url=url
-            ) from e
+        attempt = 1
+        while True:
+            try:
+                delivery = _stream_to_file(url, _DOWNLOAD_HEADERS, path)
+                break
+            except BulkDownloadHTTPError as e:
+                if not _refused(e):
+                    raise
+                if not retries.wait(dataset, "download", attempt):
+                    raise refused("download") from e
+                attempt += 1
         if delivery is None or delivery.version is None:
             raise RefreshError(
                 f"OECD served {url} with neither ETag nor Last-Modified."
@@ -1478,10 +1564,11 @@ def stage_mirror(*, datasets: typing.Sequence[str], staging_bucket: str) -> Stag
     ``oecd/<dataset>/<sha256><ext>``, and the token the manifest already
     holds stages a confirmation as ``oecd/<dataset>/confirm-<sha256>.json``.
     An unchanged token for a release the manifest does not confirm, read
-    less than `RELEASE_GRACE` after the release was first seen, stages
-    nothing: OECD's file server may not serve the release's file yet, and an
-    ingest would not confirm it. Such a dataset is waiting. An object already
-    staged under the same name is left as it is.
+    less than `RELEASE_GRACE` after the release was first seen, still
+    stages a confirmation, and the dataset is waiting: OECD's file server
+    may not serve the release's file yet, so an ingest records the release
+    and its first sighting without confirming it. An object already staged
+    under the same name is left as it is.
 
     Args:
         datasets: `BULK_DATASETS` names to stage, in order.
@@ -1531,10 +1618,12 @@ def _stage_dataset(
     """Stage *dataset*'s file, or a confirmation of the mirror's copy.
 
     Returns:
-        "staged" when an object is staged, "current" when the manifest
-        confirms the dataset for OECD's current release, and "waiting" when
-        OECD's file server still serves the mirror's file for a release first
-        seen less than `RELEASE_GRACE` ago.
+        "current" when the manifest confirms the dataset for OECD's current
+        release and nothing is staged. "waiting" when OECD's file server
+        still serves the mirror's file for a release first seen less than
+        `RELEASE_GRACE` ago; a confirmation is staged, which an ingest
+        records without confirming. "staged" when any other object is
+        staged.
 
     Raises:
         RefreshError: If the SDMX API does not return the release, OECD's file
@@ -1570,16 +1659,11 @@ def _stage_dataset(
     if entry is not None and entry.token == probed:
         # An ingest applies a confirmation as `_unchanged_file` does, which
         # waits out the grace for a release the manifest does not confirm.
+        # Inside the grace the confirmation is still staged, so the ingest
+        # records the release's first_seen even when no daily run has.
         first_seen = _first_seen(release, record=record, entry=entry, now=staged_at)
         confirmed = record is not None and record.confirms(release)
-        if not confirmed and staged_at - first_seen < RELEASE_GRACE:
-            logger.warning(
-                f"{dataset}: OECD has published release {release}, but its file "
-                f"server still serves {probed}, the file the mirror holds. OECD "
-                "can update the release before its files; try again in a few "
-                "hours. Nothing staged."
-            )
-            return "waiting"
+        waiting = not confirmed and staged_at - first_seen < RELEASE_GRACE
         confirmation = _StagedFile(
             url=url,
             token=probed,
@@ -1596,6 +1680,15 @@ def _stage_dataset(
             path = Path(tmp) / "confirmation.json"
             path.write_bytes(body)
             _stage_upload(path, bucket=staging_bucket, key=key, staged=confirmation)
+        if waiting:
+            logger.warning(
+                f"{dataset}: OECD has published release {release}, but its file "
+                f"server still serves {probed}, the file the mirror holds. OECD "
+                "can update the release before its files; try again in a few "
+                f"hours. Staged {key} so the mirror records when the release "
+                "was first seen."
+            )
+            return "waiting"
         logger.info(
             f"{dataset}: OECD still serves {probed}, the file the mirror holds; "
             f"staged a confirmation for release {release} as {key}."
@@ -2064,6 +2157,11 @@ def _apply_staged(
                 "file server serves."
             )
         record = records.get(url)
+        # The release was seen no later than the stage, even when no run of
+        # the daily job has read it.
+        first_seen = min(
+            _first_seen(release, record=record, entry=entry, now=staged_at), staged_at
+        )
         return _unchanged_file(
             dataset,
             url=url,
@@ -2071,7 +2169,7 @@ def _apply_staged(
             files=files,
             records=records,
             release=release,
-            first_seen=_first_seen(release, record=record, entry=entry, now=now),
+            first_seen=first_seen,
             label_release=label_release,
             last_modified=staged.last_modified,
             now=staged_at,
@@ -2371,12 +2469,12 @@ def _require_env(name: str) -> str:
 def main(argv: list[str] | None = None) -> int:
     """Run a refresh, prune, stage, ingest or status and return the exit code.
 
-    ``--stage`` exits 0 when it staged something and nothing failed,
-    `EXIT_NOTHING_TO_STAGE` when every dataset is current, `EXIT_WAITING` when
-    it staged nothing because OECD's file server does not serve a new
-    release's file yet, `EXIT_PARTLY_STAGED` when it staged some and others
-    failed, and 1 when it staged nothing and something failed. Every other
-    mode exits 0 or 1.
+    ``--stage`` exits 0 when it staged something besides waiting
+    confirmations and nothing failed, `EXIT_NOTHING_TO_STAGE` when every
+    dataset is current, `EXIT_WAITING` when it staged only confirmations for
+    releases whose new file OECD's file server may not serve yet,
+    `EXIT_PARTLY_STAGED` when it staged some and others failed, and 1 when it
+    staged nothing and something failed. Every other mode exits 0 or 1.
     """
     parser = argparse.ArgumentParser(
         description="Refresh the R2 mirror of OECD bulk files."
@@ -2497,7 +2595,7 @@ def _stage_exit_code(result: StageResult) -> int:
         )
     if failed:
         logger.error(f"Not staged: {', '.join(failed)}.")
-        return EXIT_PARTLY_STAGED if staged else 1
+        return EXIT_PARTLY_STAGED if staged or waiting else 1
     if staged:
         logger.info(f"Staged: {', '.join(staged)}.")
         return 0

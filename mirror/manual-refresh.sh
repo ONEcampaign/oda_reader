@@ -16,15 +16,16 @@
 #      mirror.
 # When every dataset is already current, it says so and stops after step 1. When OECD
 # has published a release but its file server still serves the old file, step 1 stages
-# nothing for that dataset; if nothing else was staged, the script says to try again in
-# a few hours and stops after step 1.
+# a confirmation that the job records without confirming, so the mirror counts the
+# release's three-day wait from this run. If that is all it staged, the script runs
+# the job and then says to try again in a few hours.
 #
 # Arguments go to step 1, for example --dataset dac1. Safe to run again.
 # Refuses to run unless the checkout is on main, since the refresher imports this
 # checkout's oda_reader; set ODA_MIRROR_ALLOW_BRANCH=1 to run from another branch.
 #
-# Exit codes: 0 when the job ran and everything staged was published, when nothing
-# needed refreshing, or when OECD has not published the new files yet; 1 otherwise.
+# Exit codes: 0 when the job ran and everything staged was published or recorded, or
+# when nothing needed refreshing; 1 otherwise.
 set -euo pipefail
 
 PROJECT="prod-fin-observatory"
@@ -79,11 +80,7 @@ case "$status" in
     echo
     echo "Some datasets could not be staged; the log above says why. Publishing the rest."
     ;;
-  "$EXIT_WAITING")
-    echo
-    echo "OECD has not published the new files yet; try again in a few hours."
-    exit 0
-    ;;
+  "$EXIT_WAITING") ;;
   *)
     echo
     echo "Nothing was staged; the log above says why. The job was not started." >&2
@@ -108,6 +105,10 @@ echo
 echo "The mirror's manifest now says:"
 uv run --group mirror python -m scripts.mirror.refresh_oecd_mirror --status "$@" || true
 
+if [ "$status" -eq "$EXIT_WAITING" ]; then
+  echo
+  echo "OECD has not published the new files yet; try again in a few hours."
+fi
 if [ "$status" -eq "$EXIT_PARTLY_STAGED" ]; then
   exit 1
 fi
