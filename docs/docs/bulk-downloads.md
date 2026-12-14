@@ -433,7 +433,7 @@ Online, `release()` reads the token of the file OECD publishes now and downloads
 `scan()` and `release()` take the same keyword arguments:
 
 - `offline=True` makes no network request and uses the cached or registered copy, whatever its age. A cold cache raises `BulkFileNotCachedError`.
-- `refresh=True` downloads the bulk file again and bypasses the cached dataflow annotations. It cannot be combined with `offline=True`.
+- `refresh=True` downloads the bulk file again and bypasses the cached dataflow annotations and the cached latest dataflow version, so it reads the version the OECD publishes at the time of the call. It cannot be combined with `offline=True`.
 - `cache_dir=` reads and writes the bulk file and its conversion under another cache root for this call only, leaving the process-wide root unchanged. The dataflow annotations are still looked up through the process-wide HTTP cache.
 
 `oda_reader.cache_info()` lists the cached bulk files as `BulkFileInfo` records: `dataset`, `release`, `label_release`, `downloaded`, `source`, `size_bytes`, `derived_bytes`, `stale`, `path` and `published`. `source` is `"download"` for a file from OECD, `"mirror"` for one from the [bulk-file mirror](#bulk-file-mirror) after OECD refused the download, or `"registered"` for one put in with `register_bulk_file`. `derived_bytes` is the disk space of the Parquet files `scan()` made from the bulk file. A CRS hard link counts as 0.

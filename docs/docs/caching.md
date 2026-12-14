@@ -326,7 +326,9 @@ cache for that one metadata lookup, re-resolves the URL against the live
 OECD server, and retries the download once with the fresh result. This is
 separate from the bulk-file cache above (which governs the downloaded
 parquet/zip itself) and from `clear_version_cache()` (which governs
-discovered dataflow _versions_, not resolved file URLs). You don't need to
+discovered dataflow _versions_, not resolved file URLs). The retry also
+re-reads the latest dataflow version, so a version published within the day is
+seen. You don't need to
 call anything to get this behaviour. It runs automatically for
 `bulk_download_crs()`, `download_crs_file()`, `bulk_download_dac1()`,
 `bulk_download_dac2a()`, `bulk_download_dac2b()`, and `bulk_download_multisystem()`.

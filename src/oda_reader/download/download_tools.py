@@ -38,6 +38,7 @@ from oda_reader.common import (
     API_RATE_LIMITER,
     _get_response_content,
     _get_response_text,
+    _reject_url_save_path,
     api_response_to_df,
 )
 from oda_reader.download.mirror import (
@@ -572,6 +573,7 @@ def _save_or_return_parquet_files_from_content(
         list[pd.DataFrame] | Iterator[pd.DataFrame] | None
     """
 
+    _reject_url_save_path(save_to_path, name="save_to_path")
     save_to_path = Path(save_to_path).expanduser().resolve() if save_to_path else None
 
     with _open_zip(response_content=response_content) as z:
@@ -717,6 +719,7 @@ def _save_or_return_bare_parquet(
     """
     dest_name = Path(urlsplit(url).path).name or f"{parquet_path.name}.parquet"
 
+    _reject_url_save_path(save_to_path, name="save_to_path")
     if save_to_path:
         dest_dir = Path(save_to_path).expanduser().resolve()
         dest_dir.mkdir(parents=True, exist_ok=True)
@@ -764,6 +767,7 @@ def _save_or_return_excel_files_from_content(
     Returns:
         pd.DataFrame | None: The extracted DataFrame if not saving, else None.
     """
+    _reject_url_save_path(save_to_path, name="save_to_path")
     save_to_path = Path(save_to_path).expanduser().resolve() if save_to_path else None
 
     with zipfile.ZipFile(io.BytesIO(response_content)) as z:
@@ -786,7 +790,7 @@ def _save_or_return_excel_files_from_content(
 
         if save_to_path:
             save_to_path.mkdir(parents=True, exist_ok=True)
-            output_file = save_to_path / Path(excel_file).name
+            output_file = save_to_path / Path(excel_file).with_suffix(".parquet").name
             logger.info(f"Saving {excel_file} as parquet to {output_file}")
             df = df.astype(
                 {
@@ -1515,6 +1519,8 @@ def bulk_download_parquet(
         the error is raised at once, with no re-resolution. Other HTTP errors
         are also raised at once.
     """
+    _reject_url_save_path(save_to_path, name="save_to_path")
+
     if is_txt is not None:
         warnings.warn(
             "The 'is_txt' parameter is deprecated and will be removed in a future "
@@ -2249,6 +2255,8 @@ def bulk_download_aiddata(
     Returns:
         pd.DataFrame | None: DataFrame if not saving, else None.
     """
+    _reject_url_save_path(save_to_path, name="save_to_path")
+
     if save_to_path:
         logger.info(f"The file will be saved to {save_to_path}.")
     else:
@@ -2585,6 +2593,8 @@ def get_bulk_file_url(
             version is discovered automatically.
         bypass_annotation_cache: If ``True``, bypass the 7-day HTTP cache on
             the dataflow XML fetch and overwrite it with a fresh response.
+            Also re-reads the latest dataflow version and skips the cached
+            one.
 
     Returns:
         str: The resolved, percent-encoded, allowlist-checked URL.
@@ -2632,7 +2642,10 @@ def get_bulk_file_url_with_version(
 
     The version to query is determined as follows:
 
-    1. If *latest_flow* is provided, try that version first.
+    1. If *latest_flow* is provided, try that version first, unless
+       *bypass_annotation_cache* is set: then discovery runs first and
+       *latest_flow* is the fallback, since the old version may still answer
+       with a retired file.
     2. If it fails (non-2xx, or the label isn't found), call
        :func:`~oda_reader.download.version_discovery.discover_latest_version`
        to obtain the authoritative latest version and retry once.
@@ -2649,6 +2662,8 @@ def get_bulk_file_url_with_version(
             version is discovered automatically.
         bypass_annotation_cache: If ``True``, bypass the 7-day HTTP cache on
             the dataflow XML fetch and overwrite it with a fresh response.
+            Also re-reads the latest dataflow version and skips the cached
+            one.
             Used by `bulk_download_parquet`'s stale-annotation recovery,
             for the narrower case that recovery covers (a retired dataflow
             version, or a renamed/moved file -- not routine republishing,
@@ -2755,21 +2770,33 @@ def _resolve_bulk_file(
         url, release = result
         return _finalize_resolved_url(url), release
 
-    # --- Step 1: try an explicit version if provided ---
-    if latest_flow is not None:
-        result = _try_version(latest_flow)
-        if result is not None:
-            return _finalize(result)
-
-    # --- Step 2 (or Step 1 when latest_flow is None): use version discovery ---
-    if dataflow_id is not None:
+    def _try_discovered() -> tuple[str, str | None] | None:
+        if dataflow_id is None:
+            return None
         try:
-            discovered_version = discover_latest_version(dataflow_id)
-            result = _try_version(discovered_version)
-            if result is not None:
-                return _finalize(result)
+            discovered_version = discover_latest_version(
+                dataflow_id, refresh=bypass_annotation_cache
+            )
+            return _try_version(discovered_version)
         except (ConnectionError, ValueError):
             logger.info("Version discovery failed; falling back to version scan.")
+            return None
+
+    def _try_explicit() -> tuple[str, str | None] | None:
+        return None if latest_flow is None else _try_version(latest_flow)
+
+    # A bypass means the caller's URL went stale. An explicit version may
+    # still answer 200 with the retired file, so discovery goes first and the
+    # explicit version is the fallback. Otherwise the explicit version leads.
+    attempts = (
+        (_try_discovered, _try_explicit)
+        if bypass_annotation_cache
+        else (_try_explicit, _try_discovered)
+    )
+    for attempt in attempts:
+        result = attempt()
+        if result is not None:
+            return _finalize(result)
 
     # --- Step 3: fall back to a decrement scan from 2.0 ---
     start = latest_flow if latest_flow is not None else 2.0

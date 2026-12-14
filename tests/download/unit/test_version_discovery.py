@@ -352,3 +352,19 @@ def test_latest_lookup_expires_after_one_day(
     assert get_url_expiration(url.url, session.settings.urls_expire_after) == (
         expire_after
     )
+
+
+@pytest.mark.unit
+class TestRefresh:
+    """`refresh=True` reads the OECD's current latest version."""
+
+    def test_refresh_bypasses_cached_latest(self, mock_http):
+        resolve_dataflow(DAC1)
+        mock_http.side_effect = [
+            (200, _fixture("structure_dac1_1.5.xml"), False),
+        ]
+
+        assert discover_latest_version(DAC1) == "1.8"
+        assert discover_latest_version(DAC1, refresh=True) == "1.5"
+        assert discover_latest_version(DAC1) == "1.5"
+        assert _force_refresh_flags(mock_http) == [False, True]
