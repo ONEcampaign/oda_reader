@@ -1015,11 +1015,45 @@ class TestGetBulkFileUrl:
             return_value=(200, _annotation_xml(LABEL, RESOLVED_URL), False),
         )
 
+        mocker.patch(
+            "oda_reader.download.download_tools.discover_latest_version",
+            return_value="1.6",
+        )
+
         get_bulk_file_url(
             FLOW_URL, LABEL, latest_flow=1.6, bypass_annotation_cache=True
         )
 
         assert mock_get.call_args.kwargs["force_refresh"] is True
+
+    @pytest.mark.parametrize("discovery_works", [True, False])
+    def test_bypass_discovers_before_explicit_version(self, mocker, discovery_works):
+        """A bypass tries the discovered version first; latest_flow is the fallback."""
+        old_url = RESOLVED_URL.replace(".parquet", "-retired.parquet")
+        by_version = {
+            "1.8": (200, _annotation_xml(LABEL, old_url), False),
+            "1.9": (200, _annotation_xml(LABEL, RESOLVED_URL), False),
+        }
+        mocker.patch(
+            "oda_reader.download.download_tools._get_response_text",
+            side_effect=lambda url, **_: by_version[url.removeprefix(FLOW_URL)],
+        )
+        if discovery_works:
+            mocker.patch(
+                "oda_reader.download.download_tools.discover_latest_version",
+                return_value="1.9",
+            )
+        else:
+            mocker.patch(
+                "oda_reader.download.download_tools.discover_latest_version",
+                side_effect=ConnectionError("metadata endpoint down"),
+            )
+
+        result = get_bulk_file_url(
+            FLOW_URL, LABEL, latest_flow=1.8, bypass_annotation_cache=True
+        )
+
+        assert result == (RESOLVED_URL if discovery_works else old_url)
 
     def test_annotation_cache_not_bypassed_by_default(self, mocker):
         """Without the flag, force_refresh stays False."""
@@ -1063,6 +1097,22 @@ class TestGetBulkFileUrl:
 
         assert (url, version) == (RESOLVED_URL, expected)
         probe.assert_called_once_with(RESOLVED_URL)
+
+    @pytest.mark.parametrize("bypass", [False, True])
+    def test_bypass_reaches_version_discovery(self, mocker, bypass):
+        """A bypassed annotation lookup also bypasses the cached latest version."""
+        mocker.patch(
+            "oda_reader.download.download_tools._get_response_text",
+            return_value=(200, _annotation_xml(LABEL, RESOLVED_URL), False),
+        )
+        discover = mocker.patch(
+            "oda_reader.download.download_tools.discover_latest_version",
+            return_value="1.7",
+        )
+
+        get_bulk_file_url(FLOW_URL, LABEL, bypass_annotation_cache=bypass)
+
+        assert discover.call_args.kwargs == {"refresh": bypass}
 
 
 @pytest.mark.unit

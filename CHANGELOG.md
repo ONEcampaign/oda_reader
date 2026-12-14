@@ -8,6 +8,11 @@
   `ScannedTable.label_release` and `BulkFileInfo.label_release` carry Multisystem's id as well
   as CRS's, and `published` can differ from the date in either.
 
+- **`refresh=True` on `scan()`, `lease()`, `release()` and `label_release()` also bypasses the
+  cached latest dataflow version.** A refreshed call resolves the version the OECD publishes at
+  the time of the call, with no need for `clear_version_cache()` first. Calls without `refresh`
+  keep using the cache.
+
 - **A `save_to_path` that is a URL such as `gs://bucket/x` raises `ValueError` before any
   download.** The bulk download functions and `download_crdf_file` used to read it as a relative
   path and write a local `gs:` directory.
