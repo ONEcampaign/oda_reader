@@ -1,0 +1,6 @@
+# Used by `docker build -f mirror/cloudrun/Dockerfile .` from the repository root.
+# deploy.sh copies it to .dockerignore in the staged source tree.
+**/__pycache__
+**/*.py[cod]
+.venv
+.git

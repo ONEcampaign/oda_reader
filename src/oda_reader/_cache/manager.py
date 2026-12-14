@@ -12,10 +12,10 @@ import tempfile
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import KW_ONLY, dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, Literal
 
 from filelock import FileLock
 
@@ -33,22 +33,55 @@ ISO_FORMAT = "%Y-%m-%dT%H:%M:%S%z"
 _TMP_MAX_AGE_SECONDS = 86_400  # 24 hours
 _SNAPSHOT_PREFIX = ".snapshot-"
 
+# Where a cached payload came from: its own host, the bulk-file mirror, or
+# a local file put in with `CacheManager.register`.
+type RecordSource = Literal["download", "mirror", "registered"]
 
-class Delivery(NamedTuple):
-    """The validator a fetch delivered, and the response's Last-Modified header.
 
-    Its first two fields are the ``(token, kind)`` pair a fetcher may return instead.
+@dataclass(frozen=True)
+class Kept:
+    """A fetcher's answer that the payload cached under its key is already current.
+
+    The fetcher writes that payload's bytes to its path, and
+    ``ensure_record`` keeps the record with its version, source, content
+    hash, TTL and payload id, restarting only its download time.
 
     Attributes:
-        version: The version token of the bytes written.
-        version_kind: The validator ``version`` holds, such as ``"etag"``.
-        last_modified: The raw ``Last-Modified`` header of the response that
-            delivered the bytes, or ``None`` when it carried none.
+        record: The manifest record of the cached payload, read under the
+            cache lock.
     """
 
-    version: str
-    version_kind: str
+    record: Mapping[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class Delivery:
+    """What a `CacheEntry` fetcher delivered.
+
+    ``version`` and ``version_kind`` are the ``(token, kind)`` pair a fetcher
+    may return instead. ``source`` and ``content_hash`` are keyword-only, so
+    a positional third argument can only be ``last_modified``.
+
+    Attributes:
+        version: The version token of the bytes written (an ETag, else a
+            Last-Modified date), or ``None`` when the response carried
+            neither.
+        version_kind: The validator ``version`` holds, ``"etag"`` or
+            ``"last_modified"``.
+        last_modified: The raw ``Last-Modified`` header of the response that
+            delivered the bytes, or ``None`` when it carried none.
+        source: ``"download"`` for bytes from the file's own host,
+            ``"mirror"`` for bytes from the bulk-file mirror.
+        content_hash: The ``sha256:<hex>`` digest of the bytes, when the
+            fetcher knows it, or ``None``.
+    """
+
+    version: str | None
+    version_kind: str | None
     last_modified: str | None = None
+    _: KW_ONLY
+    source: Literal["download", "mirror"] = "download"
+    content_hash: str | None = None
 
 
 @dataclass(frozen=True)
@@ -59,17 +92,24 @@ class CacheEntry:
         key: Unique identifier (e.g., "crs_full", "aiddata")
         filename: Storage filename (e.g., "crs_full.parquet", "aiddata.parquet")
         fetcher: Callable that downloads and writes data to a given path and
-            returns the ``(token, kind)`` validator the download delivered,
-            or ``None`` when the response carried none. The record stores
-            this validator, so its version names the bytes it describes.
-            Returning a ``Delivery`` also records the response's
-            Last-Modified header.
+            returns a `Delivery` naming the validator the bytes came with,
+            their Last-Modified header and their source, a plain
+            ``(token, kind)`` validator for a download from the file's own
+            host, ``None`` for such a download that carried no validator, or
+            `Kept` when the cached payload is already current. The record
+            stores the validator, so its version names the bytes it
+            describes.
         ttl_days: Time-to-live in days (default: 90)
         version: Optional version token read before the download, such as a
             revalidation probe's. It decides whether a cached copy is stale;
             the record stores the validator the fetcher delivered.
         version_kind: Optional name of the validator ``version`` holds, such
             as ``"etag"`` or ``"last_modified"``
+        version_source: Where ``version`` came from: ``"host"`` for the file
+            host's own announcement, ``"mirror"`` for the bulk-file mirror's
+            token standing in after the host refused its version request. A
+            fetch that delivers another version logs a warning only for
+            ``"host"``, since only the host announced its version.
         url: Optional source URL, recorded in the manifest
         flow_url: Optional dataflow URL the bulk reader resolved ``url``
             from, recorded so ``find_entry`` can match it offline
@@ -82,10 +122,11 @@ class CacheEntry:
 
     key: str
     filename: str
-    fetcher: Callable[[Path], tuple[str, str] | Delivery | None]
+    fetcher: Callable[[Path], Delivery | Kept | tuple[str, str] | None]
     ttl_days: int = 90
     version: str | None = None
     version_kind: str | None = None
+    version_source: Literal["host", "mirror"] = "host"
     url: str | None = None
     flow_url: str | None = None
     label: str | None = None
@@ -170,9 +211,11 @@ class CacheManager:
 
         The record describes the payload at the returned path, so a cache hit
         reports the version stored with that payload, not ``entry.version``,
-        and a fetch records the version the fetcher returned for the bytes it
-        wrote. A fetch that delivers a version other than ``entry.version``
-        logs a warning.
+        and a fetch records the version and source the fetcher returned for
+        the bytes it wrote. A fetcher that returns `Kept` leaves the record
+        as it was, apart from its download time. A fetch that delivers a
+        version other than ``entry.version`` logs a warning when the host
+        announced that version (``entry.version_source``).
         A hit fills in any of ``url``, ``flow_url`` and ``label`` the record
         lacks from ``entry``, so a record written before those were recorded
         becomes findable by ``find_entry``.
@@ -209,28 +252,49 @@ class CacheManager:
             logger.info(f"Fetching {entry.key} (refresh={refresh})")
             # Validate only on fetch - trusting the manifest on hit avoids a
             # 10-30 s CRC walk per call on cached 976 MB zips.
-            delivered = self._install(path, entry.fetcher)
-            version, version_kind = delivered[:2] if delivered else (None, None)
-            last_modified = (
-                delivered.last_modified if isinstance(delivered, Delivery) else None
-            )
-            if entry.version is not None and version != entry.version:
+            fetched = self._install(path, entry.fetcher)
+            now = datetime.now(UTC).strftime(ISO_FORMAT)
+            if isinstance(fetched, Kept):
+                record = {
+                    **fetched.record,
+                    "filename": entry.filename,
+                    "payload_id": _payload_id(fetched.record),
+                    "downloaded_at": now,
+                }
+                manifest[entry.key] = record
+                self._save_manifest(manifest)
+                return path, record
+
+            delivered = _delivery_fields(fetched)
+            version = delivered["version"]
+            if (
+                entry.version is not None
+                and version != entry.version
+                and entry.version_source == "mirror"
+            ):
+                logger.info(
+                    f"{entry.key}: the download carried version {version!r}; the "
+                    f"bulk-file mirror holds {entry.version!r}."
+                )
+            elif entry.version is not None and version != entry.version:
+                origin = (
+                    "the bulk-file mirror's copy"
+                    if delivered["source"] == "mirror"
+                    else "the download"
+                )
                 logger.warning(
-                    f"{entry.key}: the download carried version {version!r}, not "
+                    f"{entry.key}: {origin} carried version {version!r}, not "
                     f"the {entry.version!r} the host announced before it. "
-                    "Recording the downloaded version."
+                    "Recording the version of the bytes kept."
                 )
 
             record = {
                 "filename": entry.filename,
                 "seq": _next_seq(manifest),
                 "payload_id": uuid.uuid4().hex,
-                "downloaded_at": datetime.now(UTC).strftime(ISO_FORMAT),
+                "downloaded_at": now,
                 "ttl_days": entry.ttl_days,
-                "version": version,
-                "version_kind": version_kind,
-                "last_modified": last_modified,
-                "source": "download",
+                **delivered,
                 "url": entry.url,
                 "flow_url": entry.flow_url,
                 "label": entry.label,
@@ -857,6 +921,33 @@ def _mtime_ns(path: Path) -> int:
         return path.stat().st_mtime_ns
     except OSError:
         return 0
+
+
+def _delivery_fields(delivered: Delivery | tuple[str, str] | None) -> dict[str, Any]:
+    """The manifest fields for what a fetcher returned.
+
+    A fetcher may return a plain ``(token, kind)`` validator, the shape
+    fetchers returned before `Delivery`, or ``None`` for a download that
+    carried no validator. Both describe a download from the file's own host.
+    ``content_hash`` appears only when the fetcher knew it.
+    """
+    if not isinstance(delivered, Delivery):
+        version, version_kind = delivered or (None, None)
+        return {
+            "version": version,
+            "version_kind": version_kind,
+            "last_modified": None,
+            "source": "download",
+        }
+    fields = {
+        "version": delivered.version,
+        "version_kind": delivered.version_kind,
+        "last_modified": delivered.last_modified,
+        "source": delivered.source,
+    }
+    if delivered.content_hash is not None:
+        fields["content_hash"] = delivered.content_hash
+    return fields
 
 
 def _confirmed_release(entry: CacheEntry, version: str | None) -> str | None:

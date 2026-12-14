@@ -1,12 +1,50 @@
 # Changelog for oda_reader
 
-## 1.17.0 (unreleased)
+## 1.17.0 (2026-11-02)
 
+- **Falls back to a mirror of the bulk files when OECD's file server refuses a download.** A
+  Cloudflare challenge, a 403 or a 429 (once the retries are spent) on a download or a version
+  request sends the call to the mirror. The mirror at `https://bulk.developmentfinance.org/oecd/`
+  holds byte-identical copies of the `crs`, `crs-reduced`, `dac1`, `dac2a`, `dac2b` and
+  `multisystem` files, refreshed once a day. A download from it is checked against the size and
+  SHA-256 in the mirror's manifest and cached under OECD's URL and release token, so `scan()`,
+  `lease()`, `release()` and the bulk readers treat it as OECD's file. A request OECD answers
+  never reads the mirror. A cached copy newer than the mirror's and a file put in with
+  `register_bulk_file` stay in place. When the cache holds the mirror's copy and OECD announces a
+  newer file it will not serve, the call serves the cached copy with a warning naming both
+  versions. When the mirror cannot serve the file the call raises OECD's refusal,
+  `BulkDownloadChallengeError` or `BulkDownloadHTTPError`, with a note saying why. A mirror copy
+  usually lags OECD by under a day, but a dataset the refresher cannot refresh keeps its last copy
+  until it can, and ODA Reader sets no age limit. The warning logged on each use of a mirror copy
+  gives the time the mirror last saw the file on OECD. `ODA_READER_BULK_MIRROR=off` disables the
+  mirror, and an `https` base URL points it elsewhere. Any other value raises `ValueError` on an
+  online read.
+- **`cache_info()` reports where each file came from.** `BulkFileInfo` gains `source`, one of
+  `"download"`, `"mirror"` and `"registered"`.
+- **`release()` returns the mirror's token when OECD's file server refuses its version
+  request** and the cache holds neither a newer copy nor the mirror's own bytes. With nothing
+  cached, it no longer raises `BulkFileNotCachedError` when the mirror holds the file. Online,
+  a copy cached under a URL OECD has retired no longer stands in for the current file, so
+  `release()` raises `BulkFileNotCachedError` where 1.16.0 returned that copy's token.
 - **Adds `label_release()`, which returns the release id OECD appends to a bulk dataset's
   annotation label**, such as `v20261006`, with one request for the dataflow annotations and no
   download, or `None` for DAC1, DAC2A and DAC2B, whose labels carry none.
   `ScannedTable.label_release` and `BulkFileInfo.label_release` carry Multisystem's id as well
   as CRS's, and `published` can differ from the date in either.
+- **A file from the mirror reports OECD's publish date.** The mirror's manifest records the
+  `Last-Modified` header OECD served each file with, and `ScannedTable.published` and
+  `BulkFileInfo.published` give its date for a mirror copy, as they do for a download from OECD.
+  It is `None` for a copy taken from the mirror before the manifest recorded the header.
+- **Warns when the mirror's copy is of an older release than OECD's annotation names.** When OECD
+  refuses the version request and the mirror's copy is served or its token reported, `scan()`,
+  `lease()`, `release()` and the bulk readers compare the mirror's `label_release` with the id in
+  OECD's annotation label. They log a warning when the mirror's id is older, or when either id is
+  not of the form `vYYYYMMDD` or `vYYYYMMDD-N`, and the warning gives the time the mirror last saw
+  OECD serve its copy. DAC1, DAC2A and DAC2B labels carry no id, so they get no warning.
+- `Delivery` is a frozen dataclass and gains `source`, `"download"` or `"mirror"`, and
+  `content_hash`, the `sha256:<hex>` digest of the bytes when the fetcher knows it. Both are
+  keyword-only and default, so `Delivery(token, kind, last_modified)` and 2-tuple fetchers still
+  work. Code that unpacked or indexed a `Delivery` reads its fields by name.
 
 ## 1.16.0 (2026-10-29)
 
@@ -163,7 +201,8 @@
 - **Every package message goes through a logger under `oda_reader`.** Each module logs with
   `logging.getLogger(__name__)`, sets no handler or level, and propagates to the application's
   logging. The package's messages used to be split between the `oda_importer` and `oda_reader`
-  loggers. `docs/docs/advanced.md` documents how to turn the logging up or down.
+  loggers. [`advanced.md` in v1.13.0](https://github.com/ONEcampaign/oda_reader/blob/v1.13.0/docs/docs/advanced.md)
+  documents how to turn the logging up or down.
 
 - **The `oda_importer` logger name is deprecated and removed in 2.0.** Setting a level on it or
   adding a handler (including with `propagate = False`) still applies to the package's messages
@@ -471,7 +510,7 @@
   importable from `oda_reader` directly. Only codelists `"5"` (providers) and `"13"` (recipients)
   are supported; see the [Codelists docs](https://github.com/ONEcampaign/oda_reader/blob/main/docs/docs/codelists.md)
   for the row grain and the reconcile workflow, and the
-  [Codelists Reference](https://github.com/ONEcampaign/oda_reader/blob/main/docs/docs/codelists-reference.md)
+  [Codelists Reference](https://github.com/ONEcampaign/oda_reader/blob/v1.7.0/docs/docs/codelists-reference.md)
   for the frame contract and the exception hierarchy.
   **Documented-provisional** until the earlier of a future `1.x` release or **2026-12-31**:
   breaking changes to the frame's shape are still possible during this window and will be
@@ -484,7 +523,7 @@
   scoped to the codelists actually requested, a code that reappears is a change rather than a new
   addition, and `previous` is coerced to the frame's contract dtypes on entry so a DuckDB
   `.df()` result works without manual casting. `Reconciliation.table`, `.added`, `.retired` and
-  `.changed` are documented in the [Codelists docs](https://github.com/ONEcampaign/oda_reader/blob/main/docs/docs/codelists-reference.md#reconcile).
+  `.changed` are documented in the [Codelists docs](https://github.com/ONEcampaign/oda_reader/blob/v1.7.0/docs/docs/codelists-reference.md#reconcile).
   `reconcile` supports the area contract only; it raises `CodelistValidationError` on a
   category- or agency-contract snapshot rather than silently mis-keying it.
 - Adds `fetch_code_categories()` / `parse_code_categories()` to `oda_reader.codelists`, the
@@ -498,7 +537,7 @@
   modality) carry the same code with a different meaning under CRS versus TOSSD reporting.
   `codelist_ids` has no default, unlike `fetch_codelists` — there's no sensible default across 23
   codelists, and defaulting to all of them would make a ~900 KB fetch the accidental behaviour of
-  a bare call. See the [category contract docs](https://github.com/ONEcampaign/oda_reader/blob/main/docs/docs/codelists-reference.md#category-codelists)
+  a bare call. See the [category contract docs](https://github.com/ONEcampaign/oda_reader/blob/v1.7.0/docs/docs/codelists-reference.md#category-codelists)
   for the frame contract, the five-column key, `parent_code` (the CRS sector hierarchy) and
   `dac_reference` (opaque provenance text, not a controlled vocabulary). Ships under the same
   **documented-provisional** window as the area contract.
@@ -548,7 +587,7 @@
   pipeline can validate ids or reconciliation columns against the same constants the library uses
   internally instead of hardcoding them.
 - Every supported codelist id is now named, not just numbered. Public docstrings and the
-  [Codelists docs](https://github.com/ONEcampaign/oda_reader/blob/main/docs/docs/codelists-reference.md#fetch_code_categories)
+  [Codelists docs](https://github.com/ONEcampaign/oda_reader/blob/v1.7.0/docs/docs/codelists-reference.md#fetch_code_categories)
   list all 23 category ids by OECD's own dropdown label, the area contract's `"5"` (Provider) and
   `"13"` (Recipient) are named explicitly, and the
   [Codelist ID Reference](https://github.com/ONEcampaign/oda_reader/blob/main/docs/docs/codelist-ids.md)
