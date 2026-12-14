@@ -23,11 +23,28 @@
   cached, it no longer raises `BulkFileNotCachedError` when the mirror holds the file. Online,
   a copy cached under a URL OECD has retired no longer stands in for the current file, so
   `release()` raises `BulkFileNotCachedError` where 1.16.0 returned that copy's token.
+- **Adds `label_release()`, which returns the release id OECD appends to a bulk dataset's
+  annotation label**, such as `v20261006`, with one request for the dataflow annotations and no
+  download, or `None` for DAC1, DAC2A and DAC2B, whose labels carry none.
+  `ScannedTable.label_release` and `BulkFileInfo.label_release` carry Multisystem's id as well
+  as CRS's.
+- `Delivery` gains `source`, `"download"` or `"mirror"`, and `content_hash`, the
+  `sha256:<hex>` digest of the bytes when the fetcher knows it. Both default, so existing
+  `Delivery` values and 2-tuple fetchers still work.
 
 ## 1.16.0 (2026-10-29)
 
 - **`scan()`, `lease()` and `release()` accept `"dac2b"`.** DAC2B is converted from its zipped CSV
   with the DAC2A column names, as its CSV has the same header.
+
+- **`ScannedTable` and `BulkFileInfo` gain `published`**, the UTC date of the `Last-Modified`
+  header of the response that delivered the bytes, for every dataset. It is `None` for a file
+  registered with `register_bulk_file`, a file cached by an earlier version and a response without
+  the header. For CRS it can differ from the date in `label_release`.
+
+- `oda_reader._cache` exports `Delivery`, which a `CacheEntry.fetcher` may return in place of its
+  `(token, kind)` pair, with the response's `Last-Modified` header as `last_modified`. Fetchers
+  that return a 2-tuple still work.
 
 ## 1.15.0 (2026-10-28)
 

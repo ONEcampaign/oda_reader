@@ -23,7 +23,8 @@ import typing
 import zipfile
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, date, datetime
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from types import TracebackType
 
@@ -95,11 +96,15 @@ class ScannedTable:
             A `TableLease` on it keeps it past newer releases while it is open.
         release: The release token of the bulk file it holds. See `release`.
         label_release: The readable release id OECD appends to the dataset's
-            annotation label, such as ``"v20260803"`` for CRS, or ``None``
-            when the label carries none or the host gave no token to confirm
-            it describes these bytes.
+            annotation label, such as ``"v20260803"``, or ``None`` when the
+            label carries none or the host gave no token to confirm it
+            describes these bytes. See `label_release`.
         downloaded: When the bulk file was downloaded or registered (UTC).
         columns: The Parquet file's column names, in file order.
+        published: The file host's Last-Modified date (UTC) on the response
+            that delivered these bytes. It can differ from the date in
+            `label_release`. ``None`` for a registered file, a file cached
+            before oda_reader recorded the header, or a response without one.
     """
 
     path: Path
@@ -107,6 +112,7 @@ class ScannedTable:
     label_release: str | None
     downloaded: datetime
     columns: tuple[str, ...]
+    published: date | None = None
 
 
 @dataclass(frozen=True)
@@ -134,6 +140,8 @@ class BulkFileInfo:
             moved the dataset to a new URL stays stale and is not downloaded
             again.
         path: The cached file.
+        published: The file host's Last-Modified date of the bytes held, as
+            in `ScannedTable`, or ``None``.
     """
 
     dataset: str | None
@@ -145,6 +153,7 @@ class BulkFileInfo:
     derived_bytes: int
     stale: bool
     path: Path
+    published: date | None = None
 
 
 class TableLease:
@@ -309,8 +318,8 @@ def release(
     was unreachable) gets ``"sha256:<digest of the file>"``. A download
     records the token its own response carried, so a downloaded copy's token
     names the bytes it holds even if OECD republished during the download.
-    The readable CRS id, such as ``"v20260803"``, is
-    `ScannedTable.label_release`.
+    The readable id in the annotation label, such as ``"v20260803"``, is
+    `label_release`.
 
     Online, the token describes the file OECD publishes now, read with one
     request for the dataflow annotations and a one-byte request to the file
@@ -395,6 +404,33 @@ def _cached_release(
     raise BulkFileNotCachedError(dataset=dataset, url=url)
 
 
+def label_release(dataset: ScanDataset, *, refresh: bool = False) -> str | None:
+    """Return the release id OECD appends to a bulk dataset's annotation label.
+
+    The id, such as ``"v20260803"`` or ``"v20260803-1"`` for a same-day
+    republish, is read with one request for the dataflow annotations. Nothing
+    is requested from the file host or downloaded. OECD can rewrite the file
+    without changing the label; `release` names the bytes.
+
+    Args:
+        dataset: ``"dac1"``, ``"dac2a"``, ``"dac2b"``, ``"crs"`` or
+            ``"multisystem"``.
+        refresh: If True, bypass the cached dataflow annotations.
+
+    Returns:
+        str | None: The id, or ``None`` when the label carries none.
+
+    Raises:
+        ValueError: If `dataset` is not one of the five names.
+    """
+    _check_dataset(dataset)
+    flow_url, label = BULK_DATASETS[dataset]
+    _url, release_id = _resolve_bulk_file(
+        flow_url, label, bypass_annotation_cache=refresh
+    )
+    return release_id
+
+
 def cache_info(*, cache_dir: str | Path | None = None) -> list[BulkFileInfo]:
     """List the files in the bulk file cache.
 
@@ -424,6 +460,7 @@ def cache_info(*, cache_dir: str | Path | None = None) -> list[BulkFileInfo]:
                 derived_bytes=_derived_bytes(path, stat),
                 stale=row["is_stale"],
                 path=path,
+                published=_published(row),
             )
         )
     return infos
@@ -455,6 +492,7 @@ def _scanned_table(
         label_release=record.get("release"),
         downloaded=_downloaded_at(record),
         columns=tuple(pq.read_schema(table_path).names),
+        published=_published(record),
     )
 
 
@@ -500,7 +538,7 @@ def _bulk_file(
             flow_url=flow_url,
             label=label,
             manager=manager,
-            release=label_release if dataset == "crs" else None,
+            release=label_release,
             refresh=refresh,
         )
         return _bulk_cache_key(url), path, record
@@ -532,6 +570,20 @@ def _record_release(
 
 def _downloaded_at(record: Mapping[str, typing.Any]) -> datetime:
     return datetime.strptime(record["downloaded_at"], ISO_FORMAT)
+
+
+def _published(record: Mapping[str, typing.Any]) -> date | None:
+    """The UTC date of the record's Last-Modified header, or None if unreadable."""
+    header = record.get("last_modified")
+    if not header:
+        return None
+    try:
+        published = parsedate_to_datetime(header)
+    except (TypeError, ValueError):
+        return None
+    if published.tzinfo is not None:
+        published = published.astimezone(UTC)
+    return published.date()
 
 
 def _derived_bytes(payload: Path, stat: os.stat_result | None) -> int:

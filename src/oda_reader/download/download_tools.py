@@ -28,7 +28,7 @@ from oda_reader._cache.dataframe import dataframe_cache
 from oda_reader._cache.manager import (
     CacheEntry,
     CacheManager,
-    Fetched,
+    Delivery,
     Kept,
     _payload_id,
     bulk_cache_manager,
@@ -1028,7 +1028,7 @@ def _stream_to_file(
     validate: typing.Callable[[str], None] = _validate_allowed_host,
     rate_limit: bool = True,
     verify: typing.Callable[[int, str], None] | None = None,
-) -> tuple[str, TokenKind] | None:
+) -> Delivery | None:
     """Stream a URL to the given file path and return the response's validator.
 
     Uses the shared bulk-stream session, browser-like compatibility headers,
@@ -1063,7 +1063,9 @@ def _stream_to_file(
 
     Returns:
         The ``_response_validator`` of the response whose bytes were kept,
-        so a cache records the version of the bytes it holds.
+        with that response's Last-Modified header, so a cache records the
+        version and publication date of the bytes it holds. ``None`` when
+        the response carried no validator.
     """
     request_headers = {**DEFAULT_HEADERS, **headers}
     session = _get_bulk_stream_session()
@@ -1111,7 +1113,10 @@ def _stream_to_file(
                     if truncation is None:
                         if verify is not None and digest is not None:
                             verify(bytes_written, digest.hexdigest())
-                        return _response_validator(r.headers)
+                        validator = _response_validator(r.headers)
+                        if validator is None:
+                            return None
+                        return Delivery(*validator, r.headers.get("Last-Modified"))
                     if is_last_attempt:
                         raise BulkDownloadHTTPError(
                             status_code=r.status_code,
@@ -1600,13 +1605,13 @@ def _bulk_download_parquet(
             _complete_challenge_error(e, flow_url, label, target_version)
             raise
         if (
-            isinstance(fetched, Fetched)
+            isinstance(fetched, Delivery)
             and fetched.source == "mirror"
-            and target_version not in (None, fetched.token)
+            and target_version not in (None, fetched.version)
         ):
             logger.warning(
                 f"The bulk-file mirror's copy of {target_url} is version "
-                f"{fetched.token}, not the {target_version} OECD announced; the "
+                f"{fetched.version}, not the {target_version} OECD announced; the "
                 "mirror has not caught up yet."
             )
         validate_payload_or_raise(fetched_path)
@@ -1764,7 +1769,7 @@ def _fetch_bulk_file(
     base: str | None,
     announced: str | None = None,
     cache: tuple[CacheManager, str] | None = None,
-) -> Fetched | Kept | None:
+) -> Delivery | Kept | None:
     """Stream bulk file *url* into *path*, from the mirror if OECD refuses it.
 
     When OECD's file host refuses the download (`_refused`) and the mirror
@@ -1788,9 +1793,10 @@ def _fetch_bulk_file(
             caches nothing.
 
     Returns:
-        A `Fetched` for the bytes written, ``None`` for an OECD download
+        A `Delivery` for the bytes written, ``None`` for an OECD download
         that carried no validator, or `Kept` for the cached copy kept. Bytes
-        from the mirror carry its token and SHA-256 and source ``"mirror"``.
+        from OECD carry their response's Last-Modified header; bytes from the
+        mirror carry its token and SHA-256 and source ``"mirror"``.
 
     Raises:
         BulkDownloadHTTPError: Any error OECD answered with. A refusal the
@@ -1805,7 +1811,12 @@ def _fetch_bulk_file(
         if base is None or not _refused(refusal):
             raise
         m = _mirror_copy(refusal, url=url, base=base)
-        fetched = Fetched(m.token, m.token_kind, "mirror", f"sha256:{m.sha256}")
+        fetched = Delivery(
+            m.token,
+            m.token_kind,
+            source="mirror",
+            content_hash=f"sha256:{m.sha256}",
+        )
         if cache is not None:
             found = _identified_record(*cache, m)
             record = None if found is None else found[1]
@@ -1831,7 +1842,7 @@ def _fetch_bulk_file(
                 return fetched if announced == m.token else Kept(found[1])
         _download_from_mirror(refusal, m, path, base=base)
         return fetched
-    return None if validator is None else Fetched(*validator)
+    return validator
 
 
 def _mirror_token_stands_in(manager: CacheManager, key: str, m: MirrorFile) -> bool:

@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 
+from oda_reader._cache.manager import Delivery
 from oda_reader.download.download_tools import (
     BULK_DATASETS,
     _encode_url_path,
@@ -229,7 +230,7 @@ def oecd(monkeypatch):
                 status_code=403, url=url, body="", cf_ray="abc"
             )
         path.write_bytes(f.body)
-        return (f.served or f.probe, "etag") if f.validator else None
+        return Delivery(f.served or f.probe, "etag") if f.validator else None
 
     monkeypatch.setattr(refresher, "_resolve_bulk_file", resolve)
     monkeypatch.setattr(

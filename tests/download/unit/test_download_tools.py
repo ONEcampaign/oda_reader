@@ -14,7 +14,7 @@ import requests
 
 from oda_reader import BulkDownloadChallengeError as PublicBulkDownloadChallengeError
 from oda_reader._cache.lease import release_lease, take_lease
-from oda_reader._cache.manager import CacheEntry, CacheManager, Fetched
+from oda_reader._cache.manager import CacheEntry, CacheManager, Delivery
 from oda_reader._logging import _warn_once
 from oda_reader.common import get_data_from_api
 from oda_reader.download import download_tools as dt
@@ -1861,10 +1861,13 @@ class TestStreamToFileRetry:
     @pytest.mark.parametrize(
         ("validator", "expected"),
         [
-            ({"ETag": '"B"', "Last-Modified": "Tue, 07 Jul 2026"}, ('"B"', "etag")),
+            (
+                {"ETag": '"B"', "Last-Modified": "Tue, 07 Jul 2026"},
+                Delivery('"B"', "etag", "Tue, 07 Jul 2026"),
+            ),
             (
                 {"Last-Modified": "Tue, 07 Jul 2026"},
-                ("Tue, 07 Jul 2026", "last_modified"),
+                Delivery("Tue, 07 Jul 2026", "last_modified", "Tue, 07 Jul 2026"),
             ),
             ({}, None),
         ],
@@ -2354,10 +2357,10 @@ class TestVersionThreadedInvalidation:
         ("delivered", "recorded"),
         [
             (("v1", "etag"), ("v1", "etag", "download")),
-            (Fetched("v1", "etag", "mirror"), ("v1", "etag", "mirror")),
+            (Delivery("v1", "etag", source="mirror"), ("v1", "etag", "mirror")),
             (None, (None, None, "download")),
         ],
-        ids=["plain-tuple", "fetched", "none"],
+        ids=["plain-tuple", "delivery", "none"],
     )
     def test_ensure_record_accepts_every_fetcher_shape(
         self, tmp_path, delivered, recorded

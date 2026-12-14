@@ -67,6 +67,7 @@ from oda_reader.download.mirror import (
     OBJECT_PREFIX,
     MirrorFile,
     MirrorManifest,
+    TokenKind,
     dump_manifest,
     file_sha256,
     parse_manifest,
@@ -333,7 +334,10 @@ def _refresh_dataset(
             raise RefreshError(
                 f"OECD served {url} with neither ETag nor Last-Modified."
             )
-        token, token_kind = validator
+        token = validator.version
+        # `_stream_to_file` takes the kind from `_response_validator`, which
+        # yields only "etag" or "last_modified".
+        token_kind = typing.cast(TokenKind, validator.version_kind)
         validate_payload_or_raise(path)
         sha256 = file_sha256(path)
         size = path.stat().st_size

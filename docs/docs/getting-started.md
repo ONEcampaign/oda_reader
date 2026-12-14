@@ -1,5 +1,5 @@
 ---
-description: Install ODA Reader with pip or uv, download a year of DAC1 data, filter it by donor, and fetch DAC2a.
+description: Install ODA Reader with uv or pip, download a year of DAC1 data, filter it by donor, and fetch DAC2a.
 ---
 
 # Getting Started with ODA Reader
@@ -8,16 +8,16 @@ ODA Reader provides simple Python functions to download OECD DAC data. This page
 
 ## Installation
 
-Install ODA Reader from PyPI using pip:
-
-```bash
-pip install oda-reader
-```
-
-Or using uv (recommended for faster installs):
+Add ODA Reader to a uv project. `uv add` runs inside a project, so run `uv init` first in a new folder:
 
 ```bash
 uv add oda-reader
+```
+
+Or with pip:
+
+```bash
+pip install oda-reader
 ```
 
 ODA Reader and its dependencies (pandas, requests, pyarrow, etc.) are now installed.

@@ -38,26 +38,6 @@ _SNAPSHOT_PREFIX = ".snapshot-"
 type RecordSource = Literal["download", "mirror", "registered"]
 
 
-class Fetched(NamedTuple):
-    """What a `CacheEntry` fetcher delivered.
-
-    Attributes:
-        token: The validator the bytes came with (an ETag, else a
-            Last-Modified date), or ``None`` when the response carried none.
-        kind: The header *token* came from, ``"etag"`` or
-            ``"last_modified"``, or ``None``.
-        source: ``"download"`` for bytes from the file's own host,
-            ``"mirror"`` for bytes from the bulk-file mirror.
-        content_hash: The ``sha256:<hex>`` digest of the bytes, when the
-            fetcher knows it, or ``None``.
-    """
-
-    token: str | None
-    kind: str | None
-    source: Literal["download", "mirror"] = "download"
-    content_hash: str | None = None
-
-
 @dataclass(frozen=True)
 class Kept:
     """A fetcher's answer that the payload cached under its key is already current.
@@ -74,6 +54,31 @@ class Kept:
     record: Mapping[str, Any]
 
 
+class Delivery(NamedTuple):
+    """What a `CacheEntry` fetcher delivered.
+
+    Its first two fields are the ``(token, kind)`` pair a fetcher may return instead.
+
+    Attributes:
+        version: The version token of the bytes written (an ETag, else a
+            Last-Modified date).
+        version_kind: The validator ``version`` holds, ``"etag"`` or
+            ``"last_modified"``.
+        last_modified: The raw ``Last-Modified`` header of the response that
+            delivered the bytes, or ``None`` when it carried none.
+        source: ``"download"`` for bytes from the file's own host,
+            ``"mirror"`` for bytes from the bulk-file mirror.
+        content_hash: The ``sha256:<hex>`` digest of the bytes, when the
+            fetcher knows it, or ``None``.
+    """
+
+    version: str
+    version_kind: str
+    last_modified: str | None = None
+    source: Literal["download", "mirror"] = "download"
+    content_hash: str | None = None
+
+
 @dataclass(frozen=True)
 class CacheEntry:
     """Immutable descriptor for a cacheable bulk dataset.
@@ -82,12 +87,13 @@ class CacheEntry:
         key: Unique identifier (e.g., "crs_full", "aiddata")
         filename: Storage filename (e.g., "crs_full.parquet", "aiddata.parquet")
         fetcher: Callable that downloads and writes data to a given path and
-            returns a `Fetched` naming the validator the bytes came with and
-            their source, a plain ``(token, kind)`` validator for a download
-            from the file's own host, ``None`` for such a download that
-            carried no validator, or `Kept` when the cached payload is
-            already current. The record stores the validator, so its
-            version names the bytes it describes.
+            returns a `Delivery` naming the validator the bytes came with,
+            their Last-Modified header and their source, a plain
+            ``(token, kind)`` validator for a download from the file's own
+            host, ``None`` for such a download that carried no validator, or
+            `Kept` when the cached payload is already current. The record
+            stores the validator, so its version names the bytes it
+            describes.
         ttl_days: Time-to-live in days (default: 90)
         version: Optional version token read before the download, such as a
             revalidation probe's. It decides whether a cached copy is stale;
@@ -106,7 +112,7 @@ class CacheEntry:
 
     key: str
     filename: str
-    fetcher: Callable[[Path], Fetched | Kept | tuple[str, str] | None]
+    fetcher: Callable[[Path], Delivery | Kept | tuple[str, str] | None]
     ttl_days: int = 90
     version: str | None = None
     version_kind: str | None = None
@@ -247,12 +253,12 @@ class CacheManager:
                 self._save_manifest(manifest)
                 return path, record
 
-            delivered = _as_fetched(fetched)
-            version = delivered.token
+            delivered = _delivery_fields(fetched)
+            version = delivered["version"]
             if entry.version is not None and version != entry.version:
                 origin = (
                     "the bulk-file mirror's copy"
-                    if delivered.source == "mirror"
+                    if delivered["source"] == "mirror"
                     else "the download"
                 )
                 logger.warning(
@@ -267,16 +273,12 @@ class CacheManager:
                 "payload_id": uuid.uuid4().hex,
                 "downloaded_at": now,
                 "ttl_days": entry.ttl_days,
-                "version": version,
-                "version_kind": delivered.kind,
-                "source": delivered.source,
+                **delivered,
                 "url": entry.url,
                 "flow_url": entry.flow_url,
                 "label": entry.label,
                 "release": _confirmed_release(entry, version),
             }
-            if delivered.content_hash is not None:
-                record["content_hash"] = delivered.content_hash
             manifest[entry.key] = record
             self._save_manifest(manifest)
 
@@ -632,6 +634,7 @@ class CacheManager:
                         "flow_url": record.get("flow_url"),
                         "label": record.get("label"),
                         "release": record.get("release"),
+                        "last_modified": record.get("last_modified"),
                         "content_hash": record.get("content_hash"),
                         "size_mb": size_mb,
                         "is_stale": not _is_registered(record)
@@ -899,19 +902,31 @@ def _mtime_ns(path: Path) -> int:
         return 0
 
 
-def _as_fetched(delivered: Fetched | tuple[str, str] | None) -> Fetched:
-    """What a fetcher returned, as a `Fetched`.
+def _delivery_fields(delivered: Delivery | tuple[str, str] | None) -> dict[str, Any]:
+    """The manifest fields for what a fetcher returned.
 
     A fetcher may return a plain ``(token, kind)`` validator, the shape
-    fetchers returned before `Fetched`, which describes a download from the
-    file's own host.
+    fetchers returned before `Delivery`, or ``None`` for a download that
+    carried no validator. Both describe a download from the file's own host.
+    ``content_hash`` appears only when the fetcher knew it.
     """
-    if delivered is None:
-        return Fetched(None, None)
-    if isinstance(delivered, Fetched):
-        return delivered
-    token, kind = delivered
-    return Fetched(token, kind)
+    if not isinstance(delivered, Delivery):
+        version, version_kind = delivered or (None, None)
+        return {
+            "version": version,
+            "version_kind": version_kind,
+            "last_modified": None,
+            "source": "download",
+        }
+    fields = {
+        "version": delivered.version,
+        "version_kind": delivered.version_kind,
+        "last_modified": delivered.last_modified,
+        "source": delivered.source,
+    }
+    if delivered.content_hash is not None:
+        fields["content_hash"] = delivered.content_hash
+    return fields
 
 
 def _confirmed_release(entry: CacheEntry, version: str | None) -> str | None:
