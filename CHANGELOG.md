@@ -30,7 +30,7 @@
   annotation label**, such as `v20261006`, with one request for the dataflow annotations and no
   download, or `None` for DAC1, DAC2A and DAC2B, whose labels carry none.
   `ScannedTable.label_release` and `BulkFileInfo.label_release` carry Multisystem's id as well
-  as CRS's.
+  as CRS's, and `published` can differ from the date in either.
 - **A file from the mirror reports OECD's publish date.** The mirror's manifest records the
   `Last-Modified` header OECD served each file with, and `ScannedTable.published` and
   `BulkFileInfo.published` give its date for a mirror copy, as they do for a download from OECD.
