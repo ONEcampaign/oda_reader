@@ -11,8 +11,9 @@
 #      mirror is not confirmed for downloads OECD's file (or, when the mirror already
 #      holds that file, a small confirmation), checks it, and uploads it to the staging
 #      bucket gs://prod-fin-observatory-oda-mirror-staging with your gcloud login.
-#   2. It runs the Cloud Run job oda-mirror-refresh with --ingest-staged and waits. The
-#      job checks what was staged and publishes it to the mirror.
+#   2. It runs the Cloud Run job oda-mirror-ingest and waits. The job runs the
+#      refresher's --ingest-staged mode, checks what was staged, and publishes it to the
+#      mirror.
 # When every dataset is already current, it says so and stops after step 1.
 #
 # Arguments go to step 1, for example --dataset dac1. Safe to run again.
@@ -25,7 +26,9 @@ set -euo pipefail
 
 PROJECT="prod-fin-observatory"
 REGION="europe-west1"
-JOB="oda-mirror-refresh"
+# Must match INGEST_JOB in mirror/cloudrun/deploy.sh. The group may run it only as
+# deployed, so this script passes it no arguments.
+JOB="oda-mirror-ingest"
 # Must match EXIT_NOTHING_TO_STAGE and EXIT_PARTLY_STAGED in
 # scripts/mirror/refresh_oecd_mirror.py.
 EXIT_NOTHING_TO_STAGE=3
@@ -80,9 +83,8 @@ case "$status" in
 esac
 
 echo
-echo "Running $JOB with --ingest-staged. This takes a few minutes."
-if ! gcloud run jobs execute "$JOB" --region "$REGION" --project "$PROJECT" \
-  --args=--ingest-staged --wait; then
+echo "Running $JOB. This takes a few minutes."
+if ! gcloud run jobs execute "$JOB" --region "$REGION" --project "$PROJECT" --wait; then
   echo >&2
   echo "The job did not succeed. PERMISSION_DENIED above means $account is not in the" \
     "manual refresh group; ask a maintainer to add it. Otherwise, a maintainer can read" \

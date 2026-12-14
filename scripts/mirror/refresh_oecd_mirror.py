@@ -7,9 +7,12 @@ OECD changes that constraint when it publishes the dataset, about three times
 a year.
 
 When the manifest records that the mirror's copy was confirmed for that
-release, and the bucket holds the entry's object at its recorded size, the
-dataset is current: the script stamps the entry's ``checked_at`` and sends no
-request to OECD's file server.
+release, the entry carries OECD's Last-Modified date, and the bucket holds
+the entry's object at its recorded size, the dataset is current: the script
+stamps the entry's ``checked_at`` and sends no request to OECD's file server.
+``oda_reader`` sets a cached copy's date against ``checked_at`` when the
+entry lacks Last-Modified, so an entry without it is probed, and an unchanged
+token keeps it confirmed, stamps ``checked_at`` and records the date.
 
 Otherwise it resolves OECD's bulk-file URL and probes its version token. A
 new token, or an object missing from the bucket, means a download: the script
@@ -68,18 +71,23 @@ staged with ``gcloud storage cp`` in the staging bucket as
 ``oecd/<dataset>/<sha256><ext>``. An unchanged token is staged as a
 confirmation, ``oecd/<dataset>/confirm-<sha256>.json``, a small JSON body
 named by its own hash. Both carry custom metadata: OECD's URL, the token and
-its kind, Last-Modified, and the release the stage read.
+its kind, Last-Modified, the release the stage read, and ``staged-at``, the
+stage's clock just before it asked OECD's file server.
 
-``--ingest-staged`` then runs in the Cloud Run job, which alone holds the R2
-credentials. Under the lease it lists each dataset's staged objects, newest
+``--ingest-staged`` then runs in the Cloud Run job ``oda-mirror-ingest``,
+which alone with the daily job holds the R2 credentials. Under the lease it lists each dataset's staged objects, newest
 first, and applies the first one that passes every check: its name and
 metadata, OECD's URL and current release as the job reads them, and for a
 file its size, SHA-256 and zip or parquet format. A file is stored and
 recorded as a download would be. A confirmation is applied as an unchanged
 token, with the same `RELEASE_GRACE`, and only when the manifest entry holds
-the confirmed token. After the manifest is published, the ingest deletes the
-staged objects it applied, the older ones they superseded, and the ones it
-rejected. A dataset with nothing staged is current when the manifest confirms
+the confirmed token. Either sets ``checked_at`` to the stage time: the
+``staged-at`` metadata, or the object's creation time when that is earlier
+or missing. An object staged before the entry's ``checked_at`` is skipped,
+since a later run has confirmed the entry and applying the object could roll
+it back. After the manifest is published, the ingest deletes the staged
+objects it applied, the older ones they superseded, the ones it skipped, and
+the ones it rejected. A dataset with nothing staged is current when the manifest confirms
 it, as in a refresh. The job cannot check staged bytes against OECD, so the
 trust in them rests on who may write the staging bucket and on these checks.
 
@@ -232,6 +240,13 @@ class RefreshError(Exception):
 
 class StagedObjectRejectedError(Exception):
     """A staged object fails a check, so an ingest deletes it unused."""
+
+
+class StagedObjectSupersededError(Exception):
+    """The manifest entry was confirmed after the object was staged.
+
+    An ingest deletes the object unused, and the dataset does not fail.
+    """
 
 
 class RefreshConflictError(Exception):
@@ -410,6 +425,9 @@ class _StagedFile:
             confirmation.
         sha256: The file's SHA-256, or None for a confirmation.
         size: The file's size in bytes, or None for a confirmation.
+        staged_at: The stage's clock just before it asked OECD's file server
+            for the token, or None for an object staged before stages
+            recorded it.
     """
 
     url: str
@@ -420,6 +438,7 @@ class _StagedFile:
     probe_token: str | None = None
     sha256: str | None = None
     size: int | None = None
+    staged_at: datetime | None = None
 
     def dump(self) -> dict[str, str]:
         """The object's custom metadata, without the fields that are None."""
@@ -436,6 +455,9 @@ class _StagedFile:
             "probe-token": self.probe_token,
             "sha256": self.sha256,
             "size": None if self.size is None else str(self.size),
+            "staged-at": (
+                None if self.staged_at is None else _format_timestamp(self.staged_at)
+            ),
         }
         return {key: value for key, value in fields.items() if value is not None}
 
@@ -468,6 +490,7 @@ class _StagedFile:
             case other:
                 raise ValueError(f"metadata field 'token-kind' is {other!r}")
         obs_count, size = optional("release-obs-count"), optional("size")
+        staged_at = optional("staged-at")
         return cls(
             url=required("oecd-url"),
             token=required("token"),
@@ -481,6 +504,7 @@ class _StagedFile:
             probe_token=optional("probe-token"),
             sha256=optional("sha256"),
             size=None if size is None else int(size),
+            staged_at=None if staged_at is None else _parse_timestamp(staged_at),
         )
 
 
@@ -894,16 +918,17 @@ def _stamp_if_confirmed(
     records: dict[str, _ReleaseRecord],
     now: datetime,
 ) -> bool:
-    """Stamp *url*'s ``checked_at`` if its entry is confirmed for *release*.
+    """Stamp *url*'s ``checked_at`` if its entry is current without a probe.
 
-    The entry must also name an object the bucket holds at the recorded size.
+    The entry must pass `_current_without_probe` and name an object the
+    bucket holds at the recorded size.
 
     Returns:
         Whether the entry is current and was stamped.
     """
     entry = files.get(url)
     record = records.get(url) if entry is not None else None
-    if entry is None or record is None or not record.confirms(release):
+    if entry is None or not _current_without_probe(entry, record, release):
         return False
     stored = _stored_size(client, bucket=bucket, key=entry.object)
     if stored != entry.size:
@@ -918,6 +943,25 @@ def _stamp_if_confirmed(
         "checked_at without asking OECD's file server."
     )
     return True
+
+
+def _current_without_probe(
+    entry: MirrorFile, record: _ReleaseRecord | None, release: _Release
+) -> bool:
+    """Whether the manifest shows *entry* current for *release* without a probe.
+
+    Its record must confirm *release*, and the entry must carry OECD's
+    Last-Modified date. ``oda_reader``'s ``mirror_may_replace`` sets a cached
+    copy's date against that date when both are known, and against
+    ``checked_at`` when the entry lacks it. So ``checked_at`` moves on the
+    content constraint's word alone only for an entry with the date. An
+    entry without it is probed, which records the date OECD sends.
+    """
+    return (
+        record is not None
+        and record.confirms(release)
+        and entry.last_modified is not None
+    )
 
 
 def _store_object(
@@ -989,15 +1033,29 @@ def _unchanged_file(
 ) -> _Release | None:
     """Record that OECD's file server still serves *entry*'s file for *release*.
 
-    Within `RELEASE_GRACE` of *first_seen* the file may not be regenerated
-    yet, so the entry keeps its ``checked_at`` and stays unconfirmed. After
-    it, the file is taken as the release's, with a warning.
+    *now* is when OECD's file server was seen serving it. An entry already
+    confirmed for *release* stays confirmed, with ``checked_at`` at *now*.
+    Otherwise, within `RELEASE_GRACE` of *first_seen* the file may not be
+    regenerated yet, so the entry keeps its ``checked_at`` and stays
+    unconfirmed. After it, the file is taken as the release's, with a
+    warning.
 
     Returns:
         *release* when the entry is confirmed for it, else None.
     """
     previous = records.get(url)
     downloaded = previous.downloaded if previous is not None else None
+    if previous is not None and previous.confirms(release):
+        files[url] = dataclasses.replace(
+            entry,
+            checked_at=now,
+            last_modified=_backfilled_last_modified(dataset, entry, last_modified),
+        )
+        logger.info(
+            f"{dataset}: confirmed for OECD's release {release}, and OECD's file "
+            f"server still serves {entry.token}; stamped checked_at."
+        )
+        return release
     if now - first_seen < RELEASE_GRACE:
         records[url] = _ReleaseRecord(
             release=release,
@@ -1374,13 +1432,15 @@ def _stage_dataset(
     )
     entry = files.get(url)
     record = records.get(url) if entry is not None else None
-    if entry is not None and record is not None and record.confirms(release):
+    if entry is not None and _current_without_probe(entry, record, release):
         logger.info(
             f"{dataset}: the mirror is confirmed for OECD's release {release}; "
             "nothing to stage."
         )
         return False
 
+    # Taken before the probe, so it is no later than OECD's answer.
+    staged_at = _now()
     probe = _probe_bulk_file(url)
     if probe.refused:
         raise RefreshError(_stage_refusal(dataset, "version request", url))
@@ -1396,6 +1456,7 @@ def _stage_dataset(
             token_kind=probed_kind,
             last_modified=probe.last_modified,
             release=release,
+            staged_at=staged_at,
         )
         body = (
             json.dumps(confirmation.dump(), indent=2, sort_keys=True) + "\n"
@@ -1435,6 +1496,7 @@ def _stage_dataset(
             probe_token=probed,
             sha256=file_sha256(path),
             size=path.stat().st_size,
+            staged_at=staged_at,
         )
         key = f"{prefix}{staged.sha256}{extension}"
         _stage_upload(path, bucket=staging_bucket, key=key, staged=staged)
@@ -1652,8 +1714,10 @@ def _ingest_dataset(
 ) -> _IngestOutcome:
     """Apply the newest of *dataset*'s staged objects that passes every check.
 
-    Objects that fail a check are rejected. Objects older than the one
-    applied are superseded. Both are deleted after the publish with the one
+    Objects that fail a check are rejected, and the dataset fails. Objects
+    staged before the manifest entry's ``checked_at`` are skipped, and the
+    dataset does not fail. Objects older than the one applied are
+    superseded. All of them are deleted after the publish with the one
     applied. With nothing applied, the dataset is current when its entry is
     confirmed for OECD's current release, as in a refresh.
 
@@ -1673,6 +1737,8 @@ def _ingest_dataset(
         reverse=True,
     )
     rejected: list[_StagedObject] = []
+    # Objects staged before the entry was last confirmed.
+    stale: list[_StagedObject] = []
 
     with tempfile.TemporaryDirectory(prefix="oda-mirror-") as tmp:
         for index, obj in enumerate(objects):
@@ -1698,6 +1764,13 @@ def _ingest_dataset(
                 )
                 rejected.append(obj)
                 continue
+            except StagedObjectSupersededError as e:
+                logger.warning(
+                    f"{dataset}: skipped gs://{staging.name}/{obj.name}: {e} "
+                    "It is deleted after the publish."
+                )
+                stale.append(obj)
+                continue
             superseded = objects[index + 1 :]
             for old in superseded:
                 logger.info(
@@ -1706,7 +1779,7 @@ def _ingest_dataset(
                 )
             return _IngestOutcome(
                 release=result,
-                delete=[*rejected, obj, *superseded],
+                delete=[*rejected, *stale, obj, *superseded],
                 rejected=[o.name for o in rejected],
             )
 
@@ -1727,7 +1800,7 @@ def _ingest_dataset(
         )
     return _IngestOutcome(
         release=release if stamped else None,
-        delete=rejected,
+        delete=[*rejected, *stale],
         rejected=[o.name for o in rejected],
     )
 
@@ -1749,12 +1822,17 @@ def _apply_staged(
 ) -> _Release | None:
     """Check staged *obj* and apply it to *dataset*'s entry.
 
+    The entry's ``checked_at`` becomes *obj*'s stage time (`_stage_time`),
+    when OECD's file server was seen serving the staged token.
+
     Returns:
         *release* when the entry is confirmed for it, or None while a
         confirmation waits out `RELEASE_GRACE`.
 
     Raises:
         StagedObjectRejectedError: If *obj* fails a check. Nothing changed.
+        StagedObjectSupersededError: If *obj* was staged before the entry's
+            ``checked_at``. Nothing changed.
         RefreshError: If the bucket does not hold the upload, or the object
             the entry a confirmation names, at its size.
     """
@@ -1774,6 +1852,7 @@ def _apply_staged(
             raise StagedObjectRejectedError(
                 f"it holds {obj.size} bytes, and its metadata gives {staged.size}."
             )
+        staged_at = _stage_time(obj, staged, entry=files.get(url))
         key = f"{OBJECT_PREFIX}{dataset}/{sha256}{extension}"
         path = tmp / f"staged{extension}"
         try:
@@ -1808,7 +1887,7 @@ def _apply_staged(
                 object=key,
                 size=obj.size,
                 sha256=sha256,
-                checked_at=now,
+                checked_at=staged_at,
                 last_modified=staged.last_modified,
             ),
             record=_ReleaseRecord(
@@ -1841,6 +1920,7 @@ def _apply_staged(
         entry = files.get(url)
         if entry is None:
             raise StagedObjectRejectedError(f"the manifest has no entry for {url}.")
+        staged_at = _stage_time(obj, staged, entry=entry)
         if entry.token != staged.token:
             raise StagedObjectRejectedError(
                 f"it confirms {staged.token}, but the mirror holds {entry.token}."
@@ -1864,7 +1944,7 @@ def _apply_staged(
             first_seen=_first_seen(release, record=record, entry=entry, now=now),
             label_release=label_release,
             last_modified=staged.last_modified,
-            now=now,
+            now=staged_at,
         )
 
     raise StagedObjectRejectedError(
@@ -1895,6 +1975,34 @@ def _parse_staged(
             f"current release is {release}. Run mirror/manual-refresh.sh again."
         )
     return staged
+
+
+def _stage_time(
+    obj: _StagedObject, staged: _StagedFile, *, entry: MirrorFile | None
+) -> datetime:
+    """When *obj* was staged, checked against *entry*'s ``checked_at``.
+
+    That is the ``staged-at`` the stage recorded, or the object's creation
+    time when it recorded none or a later time: the stage's clock is the
+    colleague's machine, and the bytes or the confirmation cannot predate
+    the creation of the object that holds them.
+
+    Raises:
+        StagedObjectSupersededError: If *entry* was confirmed after that
+            time, by a run that saw OECD's file server or the content
+            constraint later than the stage did. Applying *obj* would roll
+            the entry back.
+    """
+    staged_at = obj.created
+    if staged.staged_at is not None:
+        staged_at = min(staged_at, staged.staged_at)
+    if entry is not None and staged_at < entry.checked_at:
+        raise StagedObjectSupersededError(
+            f"it was staged at {_format_timestamp(staged_at)}, before the "
+            "mirror last confirmed its copy, at "
+            f"{_format_timestamp(entry.checked_at)}."
+        )
+    return staged_at
 
 
 def _download_checked(

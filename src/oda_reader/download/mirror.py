@@ -89,7 +89,8 @@ class MirrorFile:
         sha256: The file's SHA-256, lowercase hex.
         checked_at: The last time the refresher confirmed that these bytes
             are OECD's current release, from OECD's file server serving
-            *token* or from OECD's content constraint for the dataset.
+            *token*, or, for an entry with *last_modified*, from OECD's
+            content constraint for the dataset.
         last_modified: OECD's raw ``Last-Modified`` header for these bytes,
             or None when the refresher has not recorded it. A reader reports
             its date as the copy's ``published`` date.

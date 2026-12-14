@@ -12,12 +12,14 @@
 #   - the refresher image, built by Cloud Build from mirror/cloudrun/Dockerfile and tagged
 #     with the commit;
 #   - Cloud Run job oda-mirror-refresh, running that image;
+#   - Cloud Run job oda-mirror-ingest, running that image with its arguments fixed to
+#     --ingest-staged, as the same service account with the same secrets;
 #   - for the Google group in MANUAL_REFRESH_GROUP: create and read objects on the staging
-#     bucket, and run the job with --args and wait for it; skipped with a warning while
-#     MANUAL_REFRESH_GROUP is empty;
+#     bucket, and run oda-mirror-ingest without overrides and wait for it; skipped with a
+#     warning while MANUAL_REFRESH_GROUP is empty;
 #   - service account oda-mirror-scheduler, with run.invoker on the job;
 #   - Cloud Scheduler job oda-mirror-refresh-daily, which runs the job at 05:30 UTC;
-#   - log-based counter metric oda_mirror_current, counting the JSON line the refresher
+#   - log-based counter metric oda_mirror_current, counting the JSON line either job
 #     prints when it publishes the manifest with every dataset holding OECD's current
 #     release;
 #   - the alert policy in policy-not-succeeding.json, matched to an existing policy by
@@ -40,6 +42,9 @@ set -euo pipefail
 PROJECT="prod-fin-observatory"
 REGION="europe-west1"
 JOB="oda-mirror-refresh"
+# Runs only --ingest-staged, for mirror/manual-refresh.sh. Must match INGEST_JOB there
+# and the job names in policy-not-succeeding.json.
+INGEST_JOB="oda-mirror-ingest"
 SCHEDULER_JOB="oda-mirror-refresh-daily"
 SCHEDULE="30 5 * * *"
 RUNNER_SA_NAME="oda-mirror-refresher"
@@ -76,7 +81,7 @@ for arg in "$@"; do
     --dry-run) dry_run=1 ;;
     --allow-unclean) allow_unclean=1 ;;
     -h | --help)
-      sed -n '2,37p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,39p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -247,34 +252,41 @@ run "${G[@]}" builds submit "$stage" \
   --service-account "projects/$PROJECT/serviceAccounts/$BUILDER_SA" \
   --gcs-source-staging-dir "$BUILD_BUCKET/source"
 
-# --- Cloud Run job --------------------------------------------------------
+# --- Cloud Run jobs -------------------------------------------------------
 
-# Cloud Run keeps temporary files in memory, and the CRS file is 1.18 GB.
-# --max-retries 0 so a challenged run shows as one failed execution.
-run "${G[@]}" run jobs deploy "$JOB" \
-  --region "$REGION" \
-  --image "$IMAGE" \
-  --service-account "$RUNNER_SA" \
-  --memory 4Gi \
-  --cpu 2 \
-  --tasks 1 \
-  --max-retries 0 \
-  --task-timeout 3600s \
-  --set-env-vars "R2_ACCOUNT_ID=$R2_ACCOUNT_ID,ODA_MIRROR_STAGING_BUCKET=$STAGING_BUCKET_NAME" \
+# Both jobs run the same image as the same account with the same secrets.
+# Cloud Run keeps temporary files in memory, and the CRS file is 1.18 GB, which an
+# ingest may copy too. --max-retries 0 so a challenged or rejected run shows as one
+# failed execution.
+job_flags=(
+  --region "$REGION"
+  --image "$IMAGE"
+  --service-account "$RUNNER_SA"
+  --memory 4Gi
+  --cpu 2
+  --tasks 1
+  --max-retries 0
+  --task-timeout 3600s
+  --set-env-vars "R2_ACCOUNT_ID=$R2_ACCOUNT_ID,ODA_MIRROR_STAGING_BUCKET=$STAGING_BUCKET_NAME"
   --set-secrets "R2_ACCESS_KEY_ID=$SECRET_ACCESS_KEY_ID:latest,R2_SECRET_ACCESS_KEY=$SECRET_SECRET_ACCESS_KEY:latest"
+)
+run "${G[@]}" run jobs deploy "$JOB" "${job_flags[@]}"
+# The group may run this job only as deployed, so its arguments are set here.
+run "${G[@]}" run jobs deploy "$INGEST_JOB" "${job_flags[@]}" --args=--ingest-staged
 
 # --- Manual refresh group -------------------------------------------------
 
-# Bound on the bucket and the job, never the project.
+# Bound on the bucket and the ingest job, never the project or oda-mirror-refresh.
 # Bucket: objectCreator (storage.objects.create) stages files, and objectViewer
 # (storage.objects.get, storage.objects.list) lets `gcloud storage cp --no-clobber` look
 # up an object before it uploads, so a second run skips what the first staged.
 # objectCreator alone cannot overwrite or delete.
-# Job: jobsExecutorWithOverrides (run.jobs.run, run.jobs.runWithOverrides,
-# run.executions.cancel) allows `jobs execute --args=--ingest-staged`. jobsExecutor
-# lacks runWithOverrides and invoker lacks both. viewer adds run.jobs.get,
-# run.executions.get and run.operations.get, which `--wait` polls; it is the narrowest
-# predefined Cloud Run role with run.executions.get.
+# Job: jobsExecutor (run.jobs.run, run.executions.cancel) runs oda-mirror-ingest as
+# deployed. It lacks run.jobs.runWithOverrides, so the group cannot change the job's
+# arguments or environment, for example to point R2_ACCOUNT_ID at another host with
+# the R2 credentials. viewer adds run.jobs.get, run.executions.get and
+# run.operations.get, which `--wait` polls; it is the narrowest predefined Cloud Run
+# role with run.executions.get.
 if [ -z "$MANUAL_REFRESH_GROUP" ]; then
   echo "WARNING: MANUAL_REFRESH_GROUP is empty, so no one can run mirror/manual-refresh.sh" \
     "except accounts that already hold these roles. Set it in $0 and rerun." >&2
@@ -283,8 +295,8 @@ else
     run "${G[@]}" storage buckets add-iam-policy-binding "$STAGING_BUCKET" \
       --member "group:$MANUAL_REFRESH_GROUP" --role "$role" --format none
   done
-  for role in roles/run.jobsExecutorWithOverrides roles/run.viewer; do
-    run "${G[@]}" run jobs add-iam-policy-binding "$JOB" \
+  for role in roles/run.jobsExecutor roles/run.viewer; do
+    run "${G[@]}" run jobs add-iam-policy-binding "$INGEST_JOB" \
       --region "$REGION" --member "group:$MANUAL_REFRESH_GROUP" --role "$role" --format none
   done
 fi
@@ -312,11 +324,12 @@ fi
 
 # --- Log-based metric -----------------------------------------------------
 
-# Counts runs that found every dataset current, so a --dry-run or --prune execution
-# that exits 0 does not close the "mirror not confirmed current" alert.
+# Counts runs of either job that found every dataset current, so a --dry-run or
+# --prune execution that exits 0 does not close the "mirror not confirmed current"
+# alert, and a manual refresh does.
 metric_flags=(
-  --description "Runs of $JOB that confirmed the mirror holds OECD's current release of every dataset"
-  --log-filter "resource.type=\"cloud_run_job\" AND resource.labels.job_name=\"$JOB\" AND jsonPayload.event=\"$CURRENT_METRIC\""
+  --description "Runs of $JOB or $INGEST_JOB that confirmed the mirror holds OECD's current release of every dataset"
+  --log-filter "resource.type=\"cloud_run_job\" AND (resource.labels.job_name=\"$JOB\" OR resource.labels.job_name=\"$INGEST_JOB\") AND jsonPayload.event=\"$CURRENT_METRIC\""
 )
 if probe "${G[@]}" logging metrics describe "$CURRENT_METRIC"; then
   run "${G[@]}" logging metrics update "$CURRENT_METRIC" "${metric_flags[@]}"
