@@ -33,7 +33,7 @@ def _is_url_path(save_to_path: Path | str | None) -> bool:
 def _reject_url_save_path(save_to_path: Path | str | None, *, name: str) -> None:
     """Raise ValueError if *save_to_path* is a URL such as ``gs://bucket/x``.
 
-    Saving writes to the local file system; a URL would be taken as a relative
+    Saving writes to the local file system. A URL would be taken as a relative
     path and create a local directory named after its scheme.
 
     Args:
