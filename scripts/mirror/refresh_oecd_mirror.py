@@ -71,8 +71,8 @@ manifest prints one JSON line whose ``event`` is
 ``oda_mirror_manual_refresh_needed`` and whose ``datasets`` names each such
 dataset with the release's version, as ``"crs 1.8, dac1 1.9"``. A refused
 dataset the mirror holds no file for counts at once. The alert
-``oda-mirror-refresh manual refresh needed`` matches the line and emails the
-manual refresh group.
+``oda-mirror-refresh manual refresh needed`` matches the line and posts to
+``#data-team-engineering``.
 
 The current manifest is read through the S3 API, so a run works while the
 Worker serving the public URL is down.
@@ -927,7 +927,7 @@ def _log_manual_refresh_needed(refused: dict[str, _Release]) -> None:
 
     Cloud Run parses it into ``jsonPayload``. The "manual refresh needed"
     alert matches its ``event`` and puts ``datasets``, for example ``"crs
-    1.8, dac1 1.9"``, in the email it sends.
+    1.8, dac1 1.9"``, in the alert it posts.
     """
     datasets = ", ".join(f"{d} {r.version}" for d, r in refused.items())
     line = {
