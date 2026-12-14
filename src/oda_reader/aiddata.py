@@ -59,7 +59,7 @@ def _check_save_path(save_to_path: Path | str | None) -> None:
     """Raise ValueError before any download if *save_to_path* cannot be written.
 
     An intact URL string (``scheme://...``) passes to pandas. A ``Path`` collapses
-    ``//`` to ``/``, which pandas no longer reads as a URL, so a collapsed form
+    ``//`` to ``/``, which pandas does not read as a URL, so a collapsed form
     is rejected. A local path needs a parent directory and must not be a directory.
     """
     if not save_to_path:
