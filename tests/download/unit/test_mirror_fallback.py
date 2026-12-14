@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import logging
+import os
 from datetime import UTC, datetime, timedelta
 
 import pandas as pd
@@ -571,6 +572,43 @@ def test_lagging_mirror_holding_the_cached_copy_serves_it(net, caplog, cached_by
     assert net.object_requests() == []
     [warning] = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert '"oecd-3"' in warning.getMessage()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("cached_by", ["oecd", "mirror", "other token"])
+def test_kept_mirror_copy_is_hashed_once_until_the_file_changes(net, mocker, cached_by):
+    """OECD announces a newer file and refuses it; the cache holds the mirror's bytes.
+
+    Each read keeps the cached copy. Only the first read, and the first after
+    the file's modification time changes, hashes it.
+    """
+    net.publish(_OLD)
+    if cached_by == "oecd":
+        _cache_from_oecd(net, _MIRROR_TOKEN, days_ago=2)
+    elif cached_by == "mirror":
+        _ensure('"oecd-3"')  # empty cache: the mirror's copy is downloaded
+        net.requested.clear()
+    else:
+        _cache_from_oecd(net, '"oecd-1"', days_ago=2)
+    hashed = mocker.patch.object(
+        download_tools, "file_sha256", wraps=download_tools.file_sha256
+    )
+
+    def hashes_per_read() -> int:
+        hashed.reset_mock()
+        path, _record = _ensure('"oecd-3"')
+        assert path.read_bytes() == _OLD
+        return hashed.call_count
+
+    assert [hashes_per_read(), hashes_per_read()] == [1, 0]
+
+    [record] = bulk_cache_manager().list_records()
+    cached = bulk_cache_manager().base_dir / record["filename"]
+    stat = cached.stat()
+    os.utime(cached, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+
+    assert [hashes_per_read(), hashes_per_read()] == [1, 0]
+    assert net.object_requests() == []
 
 
 @pytest.mark.unit

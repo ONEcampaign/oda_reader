@@ -13,7 +13,7 @@
   `register_bulk_file` stay in place. OECD's `Last-Modified` dates for the two copies decide which
   is newer, and a file cached before 1.16.0, which has no date, is judged by its download time.
   When the cache holds the mirror's copy and OECD refuses the download, the call checks the cached
-  file's SHA-256 and serves it with a warning, keeping its source, expiry and any registration. The
+  file's SHA-256, again only after the file's size or modification time changes, and serves it with a warning, keeping its source, expiry and any registration. The
   warning names both versions when OECD announces a newer file. A cached file that does not match
   is replaced by a checked download of the mirror's copy. When the mirror cannot serve the file the call raises OECD's refusal,
   `BulkDownloadChallengeError` or `BulkDownloadHTTPError`, with a note saying why. A mirror copy

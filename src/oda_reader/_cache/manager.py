@@ -482,7 +482,15 @@ class CacheManager:
         entry_key, record = max(matches, key=lambda m: _recency(m[1]))
         return entry_key, self.base_dir / record["filename"], record
 
-    def set_content_hash(self, key: str, content_hash: str, *, payload_id: str) -> bool:
+    def set_content_hash(
+        self,
+        key: str,
+        content_hash: str,
+        *,
+        payload_id: str,
+        hashed_size: int | None = None,
+        hashed_mtime_ns: int | None = None,
+    ) -> bool:
         """Record *content_hash* on the entry ``key``, if it still holds ``payload_id``.
 
         Args:
@@ -491,6 +499,11 @@ class CacheManager:
             payload_id: The ``_payload_id`` of the record the caller hashed
                 the payload of. A different id means the payload was
                 replaced in the meantime, and nothing is written.
+            hashed_size: The payload file's size in bytes when it was hashed.
+            hashed_mtime_ns: The payload file's ``st_mtime_ns`` when it was
+                hashed. While the file's size and modification time still
+                match, a reader may trust *content_hash* without hashing the
+                file again. Fields left None are removed from the record.
 
         Returns:
             True if the hash was recorded.
@@ -501,6 +514,12 @@ class CacheManager:
             if record is None or _payload_id(record) != payload_id:
                 return False
             record["content_hash"] = content_hash
+            stamp = {"hashed_size": hashed_size, "hashed_mtime_ns": hashed_mtime_ns}
+            for field, value in stamp.items():
+                if value is None:
+                    record.pop(field, None)
+                else:
+                    record[field] = value
             self._save_manifest(manifest)
             return True
 

@@ -1886,7 +1886,7 @@ def _fetch_bulk_file(
             if (
                 found is not None
                 and holds_mirror_copy(found[1], m)
-                and _holds_mirror_bytes(found[0], m)
+                and _holds_mirror_bytes(*found, m)
             ):
                 _link_or_copy(found[0], path)
                 seen = f"{m.checked_at:%Y-%m-%d %H:%M} UTC"
@@ -1903,7 +1903,9 @@ def _fetch_bulk_file(
                         f"the bulk-file mirror's version {m.token}, last seen on "
                         f"OECD at {seen}, so it was kept."
                     )
-                return Kept(_kept_record(found[1], m, announced, release))
+                kept = _kept_record(found[1], m, announced, release)
+                # The kept file is *path*, a link to or copy of the checked one.
+                return Kept({**kept, **_hash_stamp(path)})
         _download_from_mirror(refusal, m, path, base=base)
         return fetched
     if validator is None or release is None:
@@ -1937,15 +1939,52 @@ def _delivered_release(
     return None if mirrored is None else mirrored.label_release
 
 
-def _holds_mirror_bytes(path: Path, m: MirrorFile) -> bool:
-    """Whether the file at *path* has *m*'s size and SHA-256.
+def _holds_mirror_bytes(
+    path: Path, record: typing.Mapping[str, typing.Any], m: MirrorFile
+) -> bool:
+    """Whether the file at *path*, described by *record*, has *m*'s size and SHA-256.
 
-    A file another process removed does not.
+    The file is hashed unless *record* holds a hash taken of it
+    (`_file_content_hash`). A file another process removed does not hold
+    *m*'s bytes.
     """
     try:
-        return path.stat().st_size == m.size and file_sha256(path) == m.sha256
+        return (
+            path.stat().st_size == m.size
+            and _file_content_hash(path, record) == f"sha256:{m.sha256}"
+        )
     except FileNotFoundError:
         return False
+
+
+def _file_content_hash(path: Path, record: typing.Mapping[str, typing.Any]) -> str:
+    """The ``sha256:<hex>`` digest of the file at *path*, which *record* describes.
+
+    *record*'s ``content_hash`` is taken as the digest while the file's size
+    and modification time still equal the ``hashed_size`` and
+    ``hashed_mtime_ns`` recorded beside it (`_hash_stamp`), so a cached CRS
+    file of about 1 GB is read once rather than on every read. Otherwise the
+    file is hashed.
+
+    Raises:
+        FileNotFoundError: If the file is gone.
+    """
+    content_hash = record.get("content_hash")
+    if content_hash is not None and all(
+        record.get(field) == value for field, value in _hash_stamp(path).items()
+    ):
+        return content_hash
+    return f"sha256:{file_sha256(path)}"
+
+
+def _hash_stamp(path: Path) -> dict[str, int]:
+    """The record fields that tie a ``content_hash`` to the file at *path* now.
+
+    Raises:
+        FileNotFoundError: If the file is gone.
+    """
+    stat = path.stat()
+    return {"hashed_size": stat.st_size, "hashed_mtime_ns": stat.st_mtime_ns}
 
 
 def _kept_record(
@@ -1991,8 +2030,10 @@ def _identified_record(
     """The cached payload under *key* and its record, hashed when it could be *m*.
 
     A record that carries neither *m*'s token nor a content hash, and whose
-    file is *m*'s size, has its file hashed once and the hash recorded, so
-    `holds_mirror_copy` decides on the record alone. A file of another size
+    file is *m*'s size, has its file hashed once and the hash recorded with
+    the file's size and modification time (`_hash_stamp`), so
+    `holds_mirror_copy` decides on the record alone and `_holds_mirror_bytes`
+    need not hash the file again. A file of another size
     cannot hold *m*'s bytes and is not read.
 
     Outside the cache lock another process can remove the file after its
@@ -2010,11 +2051,12 @@ def _identified_record(
     try:
         if path.stat().st_size != m.size:
             return path, record
-        content_hash = f"sha256:{file_sha256(path)}"
+        stamp = _hash_stamp(path)
+        content_hash = _file_content_hash(path, record)
     except FileNotFoundError:
         return None
-    manager.set_content_hash(key, content_hash, payload_id=_payload_id(record))
-    return path, {**record, "content_hash": content_hash}
+    manager.set_content_hash(key, content_hash, payload_id=_payload_id(record), **stamp)
+    return path, {**record, "content_hash": content_hash, **stamp}
 
 
 def _link_or_copy(source: Path, dest: Path) -> None:
