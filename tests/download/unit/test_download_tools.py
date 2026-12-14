@@ -5,7 +5,7 @@ import io
 import logging
 import warnings
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import pandas as pd
 import pyarrow
@@ -2627,6 +2627,16 @@ def test_url_save_to_path_is_rejected_and_writes_nothing(
 @pytest.mark.parametrize("path", ["C:/data/x.parquet", "C:\\data\\x.parquet"])
 def test_windows_drive_is_not_a_url(path):
     dt._reject_url_save_path(path, name="save_to_path")
+
+
+@pytest.mark.parametrize(
+    "path",
+    [str(PurePosixPath("gs://bucket/x")), str(PureWindowsPath("gs://bucket/x"))],
+    ids=["posix", "windows"],
+)
+def test_url_collapsed_by_path_is_rejected_on_either_os(path):
+    with pytest.raises(ValueError):
+        dt._reject_url_save_path(path, name="save_to_path")
 
 
 def test_bulk_download_aiddata_saves_parquet_suffix(tmp_path, monkeypatch):

@@ -21,12 +21,13 @@ from oda_reader._http_primitives import (
 from oda_reader._logging import LEGACY_LOGGER_NAME
 
 # Two or more scheme characters, so a Windows drive such as ``C:/`` is not a URL.
-# ``Path("gs://b/x")`` renders as ``gs:/b/x``, so one slash is enough to match.
-_URL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]+:/")
+# ``Path("gs://b/x")`` renders as ``gs:/b/x`` on POSIX and ``gs:\b\x`` on Windows,
+# so one slash of either kind is enough to match.
+_URL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]+:[/\\]")
 
 
 def _is_url_path(save_to_path: Path | str | None) -> bool:
-    """Return True if *save_to_path* looks like ``gs://bucket/x`` or ``gs:/bucket/x``."""
+    """Return True if *save_to_path* is a URL such as ``gs://bucket/x``, in any ``Path`` form."""
     return save_to_path is not None and bool(_URL_SCHEME_RE.match(str(save_to_path)))
 
 
