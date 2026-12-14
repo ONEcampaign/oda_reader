@@ -424,9 +424,12 @@ def mirror_may_replace(
     OECD's announced version is the mirror's token, or when the cached
     record already holds the mirror's token. A record whose content hash
     equals the mirror's SHA-256 holds the same bytes, so the rule also holds
-    and the caller skips the download. Otherwise the mirror may replace a
-    record downloaded before the refresher last saw OECD serve *m*'s token
-    (``m.checked_at``), since that copy is no newer than the mirror's.
+    and the caller skips the download. Otherwise a file put in with
+    ``register_bulk_file`` stays, since a registered copy is replaced only by
+    a download of the version OECD announces. Any other record may be
+    replaced when it was downloaded before the refresher last saw OECD serve
+    *m*'s token (``m.checked_at``), since that copy is no newer than the
+    mirror's.
 
     The last comparison sets this machine's clock against the refresher's.
     A local clock that runs ahead keeps the cached copy until a later
@@ -446,6 +449,8 @@ def mirror_may_replace(
     """
     if record is None or announced == m.token or holds_mirror_copy(record, m):
         return True
+    if record.get("source") == "registered":
+        return False
     downloaded_at = datetime.strptime(record["downloaded_at"], ISO_FORMAT)
     return downloaded_at < m.checked_at
 

@@ -227,8 +227,8 @@ class TestOnlineReadOfRegisteredEntry:
     @pytest.fixture(autouse=True)
     def _resolution(self, mocker):
         mocker.patch(
-            "oda_reader.download.download_tools._resolve_bulk_file_url",
-            return_value=_CRS_URL,
+            "oda_reader.download.download_tools._resolve_bulk_file",
+            return_value=(_CRS_URL, None),
         )
 
     @pytest.mark.parametrize(

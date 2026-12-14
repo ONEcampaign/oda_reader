@@ -34,13 +34,27 @@ function bucketKey(pathname: string): string | null {
   return key.startsWith(PREFIX) ? key : null;
 }
 
-/** True when a comma-separated entity-tag header is `*` or lists the tag (weak comparison). */
-function listsEtag(header: string, httpEtag: string): boolean {
-  const opaque = (tag: string) => tag.trim().replace(/^W\//, "");
-  return (
-    header.trim() === "*" ||
-    header.split(",").some((tag) => opaque(tag) === opaque(httpEtag))
-  );
+/**
+ * True when a comma-separated entity-tag header is `*` or lists the tag. If-None-Match uses weak
+ * comparison. If-Match uses strong comparison (RFC 9110 section 13.1.1), so a weak tag never
+ * matches there.
+ */
+function listsEtag(
+  header: string,
+  httpEtag: string,
+  comparison: "strong" | "weak",
+): boolean {
+  if (header.trim() === "*") return true;
+  const isWeak = (tag: string) => tag.startsWith("W/");
+  const opaque = (tag: string) => tag.replace(/^W\//, "");
+  return header
+    .split(",")
+    .map((tag) => tag.trim())
+    .some((tag) =>
+      comparison === "strong"
+        ? !isWeak(tag) && !isWeak(httpEtag) && tag === httpEtag
+        : opaque(tag) === opaque(httpEtag),
+    );
 }
 
 /** Status for a failed request precondition, in RFC 9110 order, or null when all pass. */
@@ -55,7 +69,7 @@ function failedPrecondition(
   const ifMatch = headers.get("if-match");
   if (
     ifMatch !== null
-      ? !listsEtag(ifMatch, object.httpEtag)
+      ? !listsEtag(ifMatch, object.httpEtag, "strong")
       : uploaded > date("if-unmodified-since")
   ) {
     return 412;
@@ -63,7 +77,7 @@ function failedPrecondition(
   const ifNoneMatch = headers.get("if-none-match");
   if (
     ifNoneMatch !== null
-      ? listsEtag(ifNoneMatch, object.httpEtag)
+      ? listsEtag(ifNoneMatch, object.httpEtag, "weak")
       : uploaded <= date("if-modified-since")
   ) {
     return 304;

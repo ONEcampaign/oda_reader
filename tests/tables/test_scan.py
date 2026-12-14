@@ -908,6 +908,7 @@ class TestRelease:
             ("downloaded-before-check", "etag-dac1-mirror"),
             ("downloaded-after-check", "etag-dac1-1"),
             ("mirror-bytes-downloaded-before-check", "etag-dac1-1"),
+            ("registered-before-check", "etag-registered"),
             (
                 "registered-mirror-bytes",
                 f"sha256:{hashlib.sha256(_ZIPS['dac1'].read_bytes()).hexdigest()}",
@@ -918,6 +919,7 @@ class TestRelease:
             "copy-older-than-check",
             "copy-newer-than-check",
             "mirror-bytes-older-than-check",
+            "registered-older-than-check",
             "registered-mirror-bytes",
         ],
     )
@@ -931,6 +933,12 @@ class TestRelease:
             )
             register_bulk_file(_ZIPS["dac1"], dataset="dac1", url=_URLS["dac1"])
             scan("dac1", offline=True)  # records the content hash
+        elif cache == "registered-before-check":
+            # Bytes other than the mirror's, registered before its check.
+            register_bulk_file(
+                _ZIPS["dac2a"], dataset="dac1", url=_URLS["dac1"], version=expected
+            )
+            _age_records(days=2)
         elif cache is not None:
             if cache == "downloaded-before-check":
                 # Bytes other than the mirror's, so only its token can match.

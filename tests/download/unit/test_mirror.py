@@ -225,6 +225,11 @@ class TestMirrorMayReplace:
              None, False),
             ({"version": "old", "downloaded_at": "2026-11-03T00:00:00+0000"},
              "newer", False),
+            ({"version": "old", "source": "registered",
+              "downloaded_at": "2026-11-02T14:59:59+0000"}, None, False),
+            ({"version": "old", "source": "registered",
+              "downloaded_at": "2026-11-02T14:59:59+0000"},
+             "0x8DF2533665E7CB7", True),
         ],
     )  # fmt: skip
     def test_rule(self, record, announced, expected):

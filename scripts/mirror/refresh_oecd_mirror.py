@@ -15,7 +15,7 @@ last 24 hours.
 One run at a time holds the lease ``locks/oecd-refresh.json``, outside the
 prefix the Worker serves. A run takes it with a conditional write and exits 1
 without touching the bucket while another run's lease is live. A lease expires
-two hours after it was taken, and a run that finds an expired or released
+90 minutes after it was taken, and a run that finds an expired or released
 lease takes it over. The manifest is published only if it still has the ETag
 read at the start of the run; otherwise the run exits 1 without publishing or
 pruning.
@@ -84,7 +84,10 @@ ATTRIBUTION = (
 )
 DEFAULT_BUCKET = "developmentfinance-bulk"
 LOCK_KEY = "locks/oecd-refresh.json"
-LOCK_TTL = timedelta(hours=2)
+# Longer than the Cloud Run job's one-hour task timeout, so a live run keeps its
+# lease, and short enough that a lease left by a killed 05:30 UTC run has
+# expired by the laptop run at 09:30 local, 07:30 UTC in summer.
+LOCK_TTL = timedelta(minutes=90)
 # An object written this recently may belong to a run still in progress.
 PRUNE_MIN_AGE = timedelta(hours=24)
 
@@ -292,8 +295,8 @@ def _refresh_dataset(
     backs the entry, or None when the entry was only stamped.
 
     Raises:
-        RefreshError: If OECD answers without a version token, or the
-            bucket does not hold the entry's object at the downloaded size.
+        RefreshError: If OECD refuses the version request or answers it
+            without a version token, or the bucket does not hold the entry's object at the downloaded size.
         BulkPayloadCorruptError: If the download is not a whole zip or
             parquet file.
     """
@@ -305,6 +308,11 @@ def _refresh_dataset(
 
     probe = _probe_bulk_file(url)
     probed = probe.token
+    if probe.refused:
+        raise RefreshError(
+            f"OECD's file server refused the version request for {url} "
+            "(a Cloudflare challenge, a 403 or a 429)."
+        )
     if probed is None:
         raise RefreshError(f"OECD sent no version token for {url}.")
 

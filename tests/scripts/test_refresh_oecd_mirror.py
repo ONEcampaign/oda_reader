@@ -189,6 +189,7 @@ class FakeFile:
     served: str | None = None  # token on the download; defaults to `probe`
     validator: bool = True  # whether the download carries ETag or Last-Modified
     challenge: bool = False
+    probe_refused: bool = False  # whether OECD refuses the version request
     last_modified: str | None = None  # the Last-Modified header OECD sends
 
 
@@ -239,6 +240,8 @@ def oecd(monkeypatch):
 
     def probe(url):
         f = by_url[url]
+        if f.probe_refused:
+            return BulkProbe(None, refused=True)
         if f.probe is None:
             return BulkProbe(None)
         return BulkProbe((f.probe, "etag"), last_modified=f.last_modified)
@@ -380,6 +383,17 @@ def test_missing_validator_refuses_the_entry(oecd, missing):
     assert f.url not in files
     assert oecd.files["dac1"].url in files
     assert not any(k.startswith("oecd/dac2b/") for k in s3.objects)
+
+
+def test_refused_probe_fails_the_dataset_naming_the_refusal(oecd, caplog):
+    oecd.files["dac2b"].probe_refused = True
+    s3 = FakeS3()
+
+    assert _run(s3, "dac2b", "dac1") == ["dac2b"]
+
+    assert oecd.files["dac2b"].url not in s3.manifest().files
+    # The runbook and both alert texts tell the reader to look for this phrase.
+    assert "refused the version request" in caplog.text
 
 
 @pytest.mark.parametrize("fault", ["challenge", "corrupt payload"])
@@ -587,17 +601,22 @@ def test_manifest_changed_during_the_run_aborts_publish_and_prune(oecd, start):
     assert s3.lease().released
 
 
+@pytest.mark.parametrize(
+    "gap",
+    [timedelta(hours=2, minutes=59), timedelta(hours=1, minutes=59)],
+    ids=["winter", "summer"],
+)
 def test_lease_left_by_a_run_killed_at_the_job_timeout_expires_before_the_laptop_run(
-    oecd, monkeypatch
+    oecd, monkeypatch, gap
 ):
-    # Cloud Run starts at 05:30 UTC and kills a run after an hour without
-    # releasing its lease; the laptop run follows at 09:30 local, three hours
-    # later in winter.
+    # Cloud Run starts at 05:30 UTC, takes the lease a minute or so later, and
+    # kills a run after an hour without releasing it. The laptop run starts
+    # at 09:30 local: 08:30 UTC in winter, 07:30 UTC in summer.
     s3 = FakeS3()
     now = [_T0]
     monkeypatch.setattr(refresher, "_now", lambda: now[0])
     refresher._acquire_lease(s3, bucket=_BUCKET)
-    now[0] = _T0 + timedelta(hours=3)
+    now[0] = _T0 + gap
 
     assert _run(s3, "dac1") == []
 

@@ -105,6 +105,11 @@ class CacheEntry:
             the record stores the validator the fetcher delivered.
         version_kind: Optional name of the validator ``version`` holds, such
             as ``"etag"`` or ``"last_modified"``
+        version_source: Where ``version`` came from: ``"host"`` for the file
+            host's own announcement, ``"mirror"`` for the bulk-file mirror's
+            token standing in after the host refused its version request. A
+            fetch that delivers another version logs a warning only for
+            ``"host"``, since only the host announced its version.
         url: Optional source URL, recorded in the manifest
         flow_url: Optional dataflow URL the bulk reader resolved ``url``
             from, recorded so ``find_entry`` can match it offline
@@ -121,6 +126,7 @@ class CacheEntry:
     ttl_days: int = 90
     version: str | None = None
     version_kind: str | None = None
+    version_source: Literal["host", "mirror"] = "host"
     url: str | None = None
     flow_url: str | None = None
     label: str | None = None
@@ -207,8 +213,9 @@ class CacheManager:
         reports the version stored with that payload, not ``entry.version``,
         and a fetch records the version and source the fetcher returned for
         the bytes it wrote. A fetcher that returns `Kept` leaves the record
-        as it was, apart from its download time. A fetch that delivers a version other than
-        ``entry.version`` logs a warning.
+        as it was, apart from its download time. A fetch that delivers a
+        version other than ``entry.version`` logs a warning when the host
+        announced that version (``entry.version_source``).
         A hit fills in any of ``url``, ``flow_url`` and ``label`` the record
         lacks from ``entry``, so a record written before those were recorded
         becomes findable by ``find_entry``.
@@ -260,7 +267,16 @@ class CacheManager:
 
             delivered = _delivery_fields(fetched)
             version = delivered["version"]
-            if entry.version is not None and version != entry.version:
+            if (
+                entry.version is not None
+                and version != entry.version
+                and entry.version_source == "mirror"
+            ):
+                logger.info(
+                    f"{entry.key}: the download carried version {version!r}; the "
+                    f"bulk-file mirror holds {entry.version!r}."
+                )
+            elif entry.version is not None and version != entry.version:
                 origin = (
                     "the bulk-file mirror's copy"
                     if delivered["source"] == "mirror"

@@ -7,8 +7,12 @@
 #   - Cloud Run job oda-mirror-refresh, built by Cloud Build from mirror/cloudrun/Dockerfile;
 #   - service account oda-mirror-scheduler, with run.invoker on the job;
 #   - Cloud Scheduler job oda-mirror-refresh-daily, which runs the job at 05:30 UTC;
-#   - the alert policies in policy-*.json, matched to existing policies by displayName.
+#   - the alert policies in policy-*.json, matched to existing policies by displayName;
+#   - one execution of the job, without waiting for it.
 # Running it again updates each resource in place.
+#
+# The "Job not succeeding" policy fires when no execution has succeeded in 36 hours,
+# which is true of a job that has never run, so the script starts one at the end.
 #
 # The image is built from origin/main. The script refuses to run unless the checkout is
 # clean and HEAD is origin/main; --allow-unclean builds from the working tree as it is.
@@ -43,7 +47,7 @@ for arg in "$@"; do
     --dry-run) dry_run=1 ;;
     --allow-unclean) allow_unclean=1 ;;
     -h | --help)
-      sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -227,7 +231,17 @@ if [ "$policy_count" -eq 0 ]; then
   exit 1
 fi
 if [ "$dry_run" -eq 1 ]; then
-  echo "Dry run: printed the commands for $policy_count alert policies and ran no gcloud command."
+  echo "Printed the commands for $policy_count alert policies."
 else
   echo "Applied $policy_count alert policies."
+fi
+
+# --- First execution ------------------------------------------------------
+
+run "${G[@]}" run jobs execute "$JOB" --region "$REGION" --async
+if [ "$dry_run" -eq 1 ]; then
+  echo "Dry run: ran no gcloud command."
+else
+  echo "Started an execution of $JOB. Follow it with:"
+  echo "  gcloud run jobs executions list --job $JOB --region $REGION --project $PROJECT --limit 1"
 fi

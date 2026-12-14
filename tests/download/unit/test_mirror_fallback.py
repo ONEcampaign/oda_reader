@@ -361,6 +361,7 @@ class TestChallengedProbe:
         net.publish()  # label release v20261006
         _ensure(None, refused=True, release="v20261007")
         net.requested.clear()
+        caplog.clear()
 
         with caplog.at_level(logging.WARNING, logger="oda_reader.download.mirror"):
             _path, record = _ensure(None, refused=True, release="v20261007")
@@ -371,6 +372,37 @@ class TestChallengedProbe:
             r for r in caplog.records if r.name == "oda_reader.download.mirror"
         ]
         assert len(lag_warnings) == 1
+
+    def test_oecd_bytes_after_a_refused_probe_draw_no_mirror_warning(self, net, caplog):
+        """OECD refused the probe but served the download, so the bytes are OECD's."""
+        _cache_from_oecd(net, '"oecd-1"', days_ago=2)
+        net.publish(checked_at=datetime.now(UTC) - timedelta(days=1))
+        net.oecd_token = '"oecd-3"'
+        caplog.clear()
+
+        with caplog.at_level(logging.WARNING):
+            _path, record = _ensure(None, refused=True, release="v20261007")
+
+        assert (record["version"], record["source"]) == ('"oecd-3"', "download")
+        # No probe confirmed that the annotation's release names these bytes.
+        assert record["release"] is None
+        assert net.object_requests() == []
+        assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+    def test_registered_copy_older_than_the_mirror_check_is_kept(self, net, tmp_path):
+        """A registered file is replaced only by the version OECD announces."""
+        path = tmp_path / "CRS.parquet"
+        path.write_bytes(_OLD)
+        register_bulk_file(path, url=_OECD_URL, version='"registered"')
+        _rewrite_records(days_ago=2)
+        net.requested.clear()
+        net.publish(checked_at=datetime.now(UTC) - timedelta(days=1))
+
+        path, record = _ensure(None, refused=True)
+
+        assert path.read_bytes() == _OLD
+        assert (record["version"], record["source"]) == ('"registered"', "registered")
+        assert net.object_requests() == []
 
     def test_cache_newer_than_the_mirror_check_is_kept(self, net):
         _cache_from_oecd(net, '"oecd-3"', days_ago=0)
@@ -424,7 +456,9 @@ class TestChallengedProbe:
         [listed] = bulk_cache_manager().list_records()
         assert listed["content_hash"] == f"sha256:{hashlib.sha256(_NEW).hexdigest()}"
 
-    def test_expired_copy_of_the_mirror_bytes_is_kept_without_a_download(self, net):
+    def test_expired_copy_of_the_mirror_bytes_is_kept_without_a_download(
+        self, net, caplog
+    ):
         net.oecd_body = _NEW
         _cache_from_oecd(net, '"oecd-1"', days_ago=100)
         _key, _path, before = bulk_cache_manager().find_record(
@@ -432,10 +466,15 @@ class TestChallengedProbe:
         )
         net.publish(_NEW, checked_at=datetime.now(UTC) - timedelta(days=1))
 
-        path, record = _ensure(None, refused=True)
+        with caplog.at_level(logging.WARNING):
+            path, record = _ensure(None, refused=True, release=None)
 
         assert path.read_bytes() == _NEW
         assert (record["version"], record["source"]) == ('"oecd-1"', "download")
+        # Using the mirror's copy warns, as a mirror download does.
+        assert [r.name for r in caplog.records if r.levelno == logging.WARNING] == [
+            "oda_reader.download.download_tools"
+        ]
         assert record["payload_id"] == before["payload_id"]
         downloaded = datetime.strptime(record["downloaded_at"], ISO_FORMAT)
         assert datetime.now(UTC) - downloaded < timedelta(hours=1)
@@ -475,18 +514,52 @@ def test_mirror_older_than_the_cache_is_not_used(net):
 
 
 @pytest.mark.unit
-def test_lagging_mirror_holding_the_cached_copy_downloads_nothing(net):
-    """OECD announces a newer file than the mirror's, which is already cached."""
-    _cache_from_oecd(net, _MIRROR_TOKEN, days_ago=2)
+@pytest.mark.parametrize("cached_by", ["oecd", "mirror"])
+def test_lagging_mirror_holding_the_cached_copy_serves_it(net, caplog, cached_by):
+    """OECD announces a newer file than the mirror's, which is already cached.
+
+    Every read serves the cached copy with a warning, whether the first read
+    found the cache empty and took the mirror's copy or found OECD's copy of
+    the same version.
+    """
     net.publish(_OLD)
+    if cached_by == "oecd":
+        _cache_from_oecd(net, _MIRROR_TOKEN, days_ago=2)
+    else:
+        _ensure('"oecd-3"')  # empty cache: the mirror's copy is downloaded
+        net.requested.clear()
+    caplog.clear()
 
-    with pytest.raises(BulkDownloadChallengeError) as exc_info:
-        _ensure('"oecd-3"')
+    with caplog.at_level(logging.WARNING):
+        path, record = _ensure('"oecd-3"')
 
-    assert "already cached" in "\n".join(exc_info.value.__notes__)
-    assert net.object_requests() == []
-    [record] = bulk_cache_manager().list_records()
+    assert path.read_bytes() == _OLD
     assert record["version"] == _MIRROR_TOKEN
+    assert net.object_requests() == []
+    [warning] = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert '"oecd-3"' in warning.getMessage()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("use_raw_cache", [True, False], ids=["cached", "uncached"])
+@pytest.mark.parametrize(
+    ("annotation", "warns"), [("v20261007", True), ("v20261006", False)]
+)
+def test_bulk_reader_warns_when_the_mirror_lags_the_annotation(
+    net, mocker, caplog, use_raw_cache, annotation, warns
+):
+    mocker.patch.object(
+        download_tools, "_resolve_bulk_file", return_value=(_OECD_URL, annotation)
+    )
+    net.probe_failure = 403
+    net.publish()  # label release v20261006
+
+    with caplog.at_level(logging.WARNING, logger="oda_reader.download.mirror"):
+        result = bulk_download_crs(use_raw_cache=use_raw_cache)
+
+    pd.testing.assert_frame_equal(result, pd.read_parquet(io.BytesIO(_NEW)))
+    lag_warnings = [r for r in caplog.records if r.name == "oda_reader.download.mirror"]
+    assert len(lag_warnings) == warns
 
 
 @pytest.mark.unit

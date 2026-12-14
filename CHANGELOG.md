@@ -9,13 +9,16 @@
   `multisystem` files, refreshed once a day. A download from it is checked against the size and
   SHA-256 in the mirror's manifest and cached under OECD's URL and release token, so `scan()`,
   `lease()`, `release()` and the bulk readers treat it as OECD's file. A request OECD answers
-  never reads the mirror. A cached copy newer than the mirror's stays in place, and when the
-  mirror cannot serve the file the call raises OECD's refusal, `BulkDownloadChallengeError` or
-  `BulkDownloadHTTPError`, with a note saying why. A mirror copy usually lags OECD by under a
-  day, but a dataset the refresher cannot refresh keeps its last copy until it can, and ODA
-  Reader sets no age limit. The warning logged on each mirror download gives the time the mirror
-  last saw the file on OECD. `ODA_READER_BULK_MIRROR=off` disables the mirror, and an `https`
-  base URL points it elsewhere. Any other value raises `ValueError` on an online read.
+  never reads the mirror. A cached copy newer than the mirror's and a file put in with
+  `register_bulk_file` stay in place. When the cache holds the mirror's copy and OECD announces a
+  newer file it will not serve, the call serves the cached copy with a warning naming both
+  versions. When the mirror cannot serve the file the call raises OECD's refusal,
+  `BulkDownloadChallengeError` or `BulkDownloadHTTPError`, with a note saying why. A mirror copy
+  usually lags OECD by under a day, but a dataset the refresher cannot refresh keeps its last copy
+  until it can, and ODA Reader sets no age limit. The warning logged on each use of a mirror copy
+  gives the time the mirror last saw the file on OECD. `ODA_READER_BULK_MIRROR=off` disables the
+  mirror, and an `https` base URL points it elsewhere. Any other value raises `ValueError` on an
+  online read.
 - **`cache_info()` reports where each file came from.** `BulkFileInfo` gains `source`, one of
   `"download"`, `"mirror"` and `"registered"`.
 - **`release()` returns the mirror's token when OECD's file server refuses its version
@@ -32,12 +35,12 @@
   `Last-Modified` header OECD served each file with, and `ScannedTable.published` and
   `BulkFileInfo.published` give its date for a mirror copy, as they do for a download from OECD.
   It is `None` for a copy taken from the mirror before the manifest recorded the header.
-- **Warns when the mirror's copy is of an older release than OECD's annotation names.** When
-  OECD refuses the version request and the mirror's token stands in, `scan()`, `lease()` and
-  `release()` compare the mirror's `label_release` with the id in OECD's annotation label. They
-  log a warning when the mirror's id is older, or when either id is not of the form `vYYYYMMDD`
-  or `vYYYYMMDD-N`, and the warning gives the time the mirror last saw OECD serve its copy.
-  DAC1, DAC2A and DAC2B labels carry no id, so they get no warning.
+- **Warns when the mirror's copy is of an older release than OECD's annotation names.** When OECD
+  refuses the version request and the mirror's copy is served or its token reported, `scan()`,
+  `lease()`, `release()` and the bulk readers compare the mirror's `label_release` with the id in
+  OECD's annotation label. They log a warning when the mirror's id is older, or when either id is
+  not of the form `vYYYYMMDD` or `vYYYYMMDD-N`, and the warning gives the time the mirror last saw
+  OECD serve its copy. DAC1, DAC2A and DAC2B labels carry no id, so they get no warning.
 - `Delivery` is a frozen dataclass and gains `source`, `"download"` or `"mirror"`, and
   `content_hash`, the `sha256:<hex>` digest of the bytes when the fetcher knows it. Both are
   keyword-only and default, so `Delivery(token, kind, last_modified)` and 2-tuple fetchers still

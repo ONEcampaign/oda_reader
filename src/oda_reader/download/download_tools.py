@@ -10,7 +10,7 @@ import time
 import typing
 import warnings
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from html import unescape
@@ -1404,11 +1404,16 @@ class BulkProbe:
             bulk-file mirror stand in for the host's token.
         last_modified: The raw ``Last-Modified`` header of the probe's
             response, or None when it carried none or the probe failed.
+        label_release: The release id of the annotation label the URL was
+            resolved from, as `_resolve_and_probe_bulk_file` read it, or
+            None. Used only to warn when the bulk-file mirror's copy is of
+            an older release (`warn_if_mirror_lags`).
     """
 
     validator: tuple[str, TokenKind] | None
     refused: bool = False
     last_modified: str | None = None
+    label_release: str | None = None
 
     @property
     def token(self) -> str | None:
@@ -1618,6 +1623,15 @@ def _bulk_download_parquet(
                 f"{fetched.version}, not the {target_version} OECD announced; the "
                 "mirror has not caught up yet."
             )
+        if (
+            isinstance(fetched, Delivery)
+            and fetched.source == "mirror"
+            and target_probe.refused
+            and base is not None
+            and (m := _mirror_file(target_url, base=base)) is not None
+        ):
+            # No token to compare, so the annotation's release is the check.
+            warn_if_mirror_lags(m, target_probe.label_release, url=target_url)
         validate_payload_or_raise(fetched_path)
         return None, fetched_path, target_key
 
@@ -1681,8 +1695,10 @@ def _ensure_cached_bulk_file(
       becomes the version the cache is checked against, if
       `mirror_token_stands` for the cached record. An older cached copy is
       then downloaded again. A *release* passed in is replaced by the
-      manifest's label release, so it names the mirror's copy, and a
-      warning is logged when that release is older (`warn_if_mirror_lags`).
+      manifest's label release, which is recorded only for bytes carrying
+      the mirror's token. When the copy served is the mirror's, a warning
+      is logged if its release is older than the annotation's
+      (`warn_if_mirror_lags`).
     - When OECD refuses the download, `_fetch_bulk_file` decides whether the
       mirror's copy may replace the cached one.
 
@@ -1700,7 +1716,9 @@ def _ensure_cached_bulk_file(
         flow_url: The dataflow URL *url* was resolved from.
         label: The annotation label *url* was resolved from.
         manager: The bulk cache to use.
-        release: The annotation label's readable release id, if recorded.
+        release: The annotation label's readable release id, to record with
+            the payload. When None, *probe*'s ``label_release`` is still
+            used for the lag warning.
         refresh: If True, download even when a current copy is cached.
 
     Returns:
@@ -1720,19 +1738,21 @@ def _ensure_cached_bulk_file(
     extension = Path(urlsplit(url).path).suffix or ".zip"
     version = announced = probe.token
     base = mirror_base_url()
+    annotation_release = release if release is not None else probe.label_release
 
-    if (
-        base is not None
-        and probe.refused
-        and version is None
-        and (m := _mirror_file(url, base=base)) is not None
-        and _mirror_token_stands_in(manager, key, m)
-    ):
+    # With OECD's probe refused, the mirror's entry, if any, may stand in.
+    m = (
+        _mirror_file(url, base=base)
+        if base is not None and probe.refused and version is None
+        else None
+    )
+    stands_in = m is not None and _mirror_token_stands_in(manager, key, m)
+    if m is not None and stands_in:
         version = m.token
-        # The manifest's label names the mirror's copy. A caller that
-        # records no label for this dataset gets none from the mirror.
+        # The manifest's label names the mirror's copy, and is recorded only
+        # for bytes carrying the mirror's token. A caller that records no
+        # label for this dataset gets none from the mirror.
         if release is not None:
-            warn_if_mirror_lags(m, release, url=url)
             release = m.label_release
 
     entry = CacheEntry(
@@ -1742,16 +1762,22 @@ def _ensure_cached_bulk_file(
             url, path, base=base, announced=announced, cache=(manager, key)
         ),
         version=version,
+        version_source="mirror" if stands_in else "host",
         url=url,
         flow_url=flow_url,
         label=label,
         release=release,
     )
     try:
-        return manager.ensure_record(entry, refresh=refresh)
+        path, record = manager.ensure_record(entry, refresh=refresh)
     except BulkDownloadChallengeError as e:
         _complete_challenge_error(e, flow_url, label, announced)
         raise
+    # Only a read that serves the mirror's copy can lag OECD. Bytes OECD
+    # delivered despite its refused probe are its own.
+    if m is not None and holds_mirror_copy(record, m):
+        warn_if_mirror_lags(m, annotation_release, url=url)
+    return path, record
 
 
 # The statuses with which OECD's bulk-file host refuses a client, beside a
@@ -1784,11 +1810,13 @@ def _fetch_bulk_file(
     With *cache*, a ``(manager, key)`` pair, the mirror's copy is used only
     if `mirror_may_replace` holds for the record under *key* at that moment.
     When that record already holds the mirror's bytes, they are linked into
-    *path* and nothing is downloaded, unless OECD announced a newer version,
-    since the mirror then has nothing newer to give. The record then keeps
-    its own version, source and TTL (`Kept`), as `_mirror_token_stands_in`
-    has it, unless OECD announced the mirror's token, which the record then
-    takes. Without a cache, any copy the mirror holds will do.
+    *path* and nothing is downloaded, with a warning that names the time the
+    mirror last saw OECD serve them. When OECD announced a newer version,
+    the mirror has nothing newer to give, so the cached copy is kept and the
+    warning names both versions. The record keeps its own version, source
+    and TTL (`Kept`), as `_mirror_token_stands_in` has it, unless OECD
+    announced the mirror's token, which the record then takes. Without a
+    cache, any copy the mirror holds will do.
 
     Args:
         url: The percent-encoded OECD URL.
@@ -1810,8 +1838,7 @@ def _fetch_bulk_file(
         BulkDownloadHTTPError: Any error OECD answered with. A refusal the
             mirror could not stand in for carries a note saying why: the
             manifest is unreadable or lacks *url*, its copy may be older
-            than the cached one or is the cached one, or its download
-            failed.
+            than the cached one, or its download failed.
     """
     try:
         validator = _stream_to_file(url, {"Accept-Encoding": "gzip"}, path)
@@ -1837,17 +1864,21 @@ def _fetch_bulk_file(
                 )
                 raise
             if found is not None and holds_mirror_copy(found[1], m):
-                if announced not in (None, m.token):
-                    refusal.add_note(
-                        f"The bulk-file mirror holds version {m.token}, which is "
-                        f"the copy already cached; OECD now announces {announced}."
-                    )
-                    raise
                 _link_or_copy(found[0], path)
-                logger.info(
-                    f"OECD refused the download of {url}; the cached copy is the "
-                    f"bulk-file mirror's version {m.token}, so it was kept."
-                )
+                seen = f"{m.checked_at:%Y-%m-%d %H:%M} UTC"
+                if announced not in (None, m.token):
+                    logger.warning(
+                        f"OECD refused the download of {url}, which it announces "
+                        f"as version {announced}. The cached copy is the bulk-file "
+                        f"mirror's version {m.token}, last seen on OECD at {seen}, "
+                        "so it was kept; the mirror has not caught up yet."
+                    )
+                else:
+                    logger.warning(
+                        f"OECD refused the download of {url}; the cached copy is "
+                        f"the bulk-file mirror's version {m.token}, last seen on "
+                        f"OECD at {seen}, so it was kept."
+                    )
                 return fetched if announced == m.token else Kept(found[1])
         _download_from_mirror(refusal, m, path, base=base)
         return fetched
@@ -2572,17 +2603,19 @@ def _resolve_and_probe_bulk_file(
 
     As `get_bulk_file_url_with_version`, which wraps it, but returns the
     whole `BulkProbe`, so a bulk reader can tell `bulk_download_parquet`
-    whether OECD refused the probe.
+    whether OECD refused the probe. The probe carries the label's release
+    id as `BulkProbe.label_release`.
 
     Raises:
         RuntimeError: If no URL for *label* can be found even after version
             discovery and scan.
         ValueError: If the resolved URL fails the host allowlist check.
     """
-    url = _resolve_bulk_file_url(
+    url, label_release = _resolve_bulk_file(
         flow_url, label, latest_flow, bypass_annotation_cache=bypass_annotation_cache
     )
-    return url, _probe_bulk_file(url)
+    probe = _probe_bulk_file(url)
+    return url, replace(probe, label_release=label_release)
 
 
 def _resolve_bulk_file_url(

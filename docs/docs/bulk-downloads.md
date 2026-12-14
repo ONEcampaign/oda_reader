@@ -554,20 +554,22 @@ the mirror and the time the mirror last saw the file on OECD. `published` on `Sc
 mirror's manifest records it, so a mirror copy reports OECD's publish date. It is `None` for a copy
 taken from the mirror before the manifest recorded that header.
 
-The mirror's refresher runs once a day, so a copy usually lags OECD by under a day, and a file
-OECD published since the last run is not there yet. A dataset the refresher cannot refresh keeps
-its last copy until a run succeeds, and ODA Reader sets no age limit on a mirror copy, so the
-time in the warning is the way to see how old a copy is. A cached copy newer than the mirror's
-stays in place, and the refetch raises OECD's refusal (`BulkDownloadChallengeError` for a
-challenge, `BulkDownloadHTTPError` for a 403 or a 429) with a note saying why the mirror was not
-used. The same happens when the mirror is unreachable, lacks the file, or serves bytes that fail the
-check. Nothing is cached in those cases. When OECD refuses a version request, ODA Reader reads the
-mirror's manifest, which downloads nothing, and the mirror's token stands in for OECD's. `release()`
-returns that token when the cache holds no newer copy, so it can name a release older than OECD's.
-When the annotation label carries a release id, as CRS and Multisystem labels do, `scan()`,
-`lease()` and `release()` compare it with the id the mirror recorded for its copy. They log a
-warning when the mirror's id is older, or when either id is not of the form `vYYYYMMDD` or
-`vYYYYMMDD-N`.
+The mirror's refresher runs once a day, so a copy usually lags OECD by under a day, and a file OECD
+published since the last run is not there yet. A dataset the refresher cannot refresh keeps its last
+copy until a run succeeds, and ODA Reader sets no age limit on a mirror copy, so the time in the
+warning is the way to see how old a copy is. When the cache already holds the mirror's copy and OECD
+announces a newer file but refuses the download, ODA Reader serves the cached copy and logs a
+warning that names both versions. A cached copy newer than the mirror's, or a file put in with
+`register_bulk_file`, stays in place, and the refetch raises OECD's refusal
+(`BulkDownloadChallengeError` for a challenge, `BulkDownloadHTTPError` for a 403 or a 429) with a
+note saying why the mirror was not used. The same happens when the mirror is unreachable, lacks the
+file, or serves bytes that fail the check. Nothing is cached in those cases. When OECD refuses a
+version request, ODA Reader reads the mirror's manifest, which downloads nothing, and the mirror's
+token stands in for OECD's. `release()` returns that token when the cache holds no newer copy, so it
+can name a release older than OECD's. When the annotation label carries a release id, as CRS and
+Multisystem labels do, `scan()`, `lease()`, `release()` and the bulk readers compare it with the id
+the mirror recorded for its copy whenever they serve or report the mirror's copy. They log a warning
+when the mirror's id is older, or when either id is not of the form `vYYYYMMDD` or `vYYYYMMDD-N`.
 
 Set `ODA_READER_BULK_MIRROR` to change the mirror:
 
