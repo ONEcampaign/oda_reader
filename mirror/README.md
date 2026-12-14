@@ -32,7 +32,7 @@ The Cloud Run job `oda-mirror-refresh` in `prod-fin-observatory` (europe-west1) 
 
 ### Deploy
 
-`cloudrun/deploy.sh` creates or updates every resource: the APIs, the three service accounts and their roles, the staging bucket and the manual refresh group's roles, the two jobs, the scheduler job, the log-based metric `oda_mirror_current`, and the two alert policies, one sending to the existing Slack notification channel `oda-mirror #data-team-engineering`. It builds the image with Cloud Build from `cloudrun/Dockerfile`, running as the service account `oda-mirror-builder`, pushes it to the Artifact Registry repository `cloud-run-source-deploy` tagged with the commit, and deploys both jobs from that image, so it needs no local Docker. Run it from a clean checkout of `origin/main`, after each release that changes `oda_reader` or the refresher:
+`cloudrun/deploy.sh` creates or updates every resource: the APIs, the three service accounts and their roles, the staging bucket and the manual refresh group's roles, the two jobs, the scheduler job, the log-based metric `oda_mirror_current`, and the two alert policies, each sending to an existing Slack notification channel (`one-data-platform-alerts` and `oda-mirror #data-team-engineering`). It builds the image with Cloud Build from `cloudrun/Dockerfile`, running as the service account `oda-mirror-builder`, pushes it to the Artifact Registry repository `cloud-run-source-deploy` tagged with the commit, and deploys both jobs from that image, so it needs no local Docker. Run it from a clean checkout of `origin/main`, after each release that changes `oda_reader` or the refresher:
 
 ```bash
 git fetch origin && git checkout --detach origin/main
@@ -64,7 +64,7 @@ Arguments after `--args` go to the refresher, comma-separated, for example `--ar
 
 Two alert policies watch the mirror:
 
-- `oda-mirror-refresh mirror not confirmed current`, in `cloudrun/policy-not-succeeding.json`, emails `dfo-alerts@one.org`. Its text carries the steps below.
+- `oda-mirror-refresh mirror not confirmed current`, in `cloudrun/policy-not-succeeding.json`, posts to the private channel `#one-data-platform-alerts` through the Slack notification channel `one-data-platform-alerts`. Its text carries the steps below.
 - `oda-mirror-refresh manual refresh needed`, in `cloudrun/policy-manual-refresh-needed.json`, posts to `#data-team-engineering` through the Slack notification channel `oda-mirror #data-team-engineering`. It fires when OECD's file server has refused `oda-mirror-refresh` a release the mirror has not confirmed for 4 hours or more, and asks a colleague to run `manual-refresh.sh`, as [Manual refresh](#manual-refresh) describes. Until then the job retries on every run.
 
 The rest of this section covers the first policy.

@@ -23,12 +23,14 @@
 #     prints when it publishes the manifest with every dataset holding OECD's current
 #     release;
 #   - the alert policy in policy-not-succeeding.json, matched to an existing policy by
-#     displayName, emailing dfo-alerts@one.org;
+#     displayName, sent to the existing Slack notification channel
+#     OPS_ALERT_SLACK_CHANNEL, which posts to #one-data-platform-alerts;
 #   - the alert policy in policy-manual-refresh-needed.json, sent to the existing Slack
-#     notification channel MANUAL_REFRESH_SLACK_CHANNEL, matched by display name, which
-#     posts to #data-team-engineering when the job cannot download a new OECD release.
-#     The script cannot create a Slack channel (that needs OAuth in the console), so it
-#     stops with instructions when the channel is missing;
+#     notification channel MANUAL_REFRESH_SLACK_CHANNEL, which posts to
+#     #data-team-engineering when the job cannot download a new OECD release.
+#     Both channels are matched by display name. The script cannot create a Slack
+#     channel (that needs OAuth in the console), so it stops with instructions when one
+#     is missing;
 #   - one execution of the job, without waiting for it.
 # Running it again updates each resource in place.
 #
@@ -75,6 +77,10 @@ MANUAL_REFRESH_GROUP="dfo-mirror-refreshers@one.org"
 # Display name of the Slack notification channel for #data-team-engineering, which the
 # "manual refresh needed" alert posts to. It must already exist in the project.
 MANUAL_REFRESH_SLACK_CHANNEL="oda-mirror #data-team-engineering"
+# Display name of the Slack notification channel for the private channel
+# #one-data-platform-alerts, which the "mirror not confirmed current" alert posts to. It
+# must already exist in the project.
+OPS_ALERT_SLACK_CHANNEL="one-data-platform-alerts"
 
 RUNNER_SA="$RUNNER_SA_NAME@$PROJECT.iam.gserviceaccount.com"
 SCHEDULER_SA="$SCHEDULER_SA_NAME@$PROJECT.iam.gserviceaccount.com"
@@ -374,36 +380,40 @@ ensure_policy() {
   fi
 }
 
-# Emails dfo-alerts@one.org, the channel the file names.
-ensure_policy "$here/policy-not-succeeding.json" "$here/policy-not-succeeding.json"
+# Set channel_id to the id of the Slack notification channel with display name $1, which
+# posts to the Slack channel $2. Stops with console instructions when none or several match.
+find_slack_channel() {
+  local name="$1" room="$2" filter matches
+  filter="displayName=\"$name\" AND type=\"slack\""
+  if [ "$dry_run" -eq 1 ]; then
+    probe "${G[@]}" beta monitoring channels list --filter "$filter" --format 'value(name)' || true
+    channel_id=""
+  else
+    channel_id="$("${G[@]}" beta monitoring channels list --filter "$filter" --format 'value(name)')"
+  fi
+  matches="$(printf '%s' "$channel_id" | grep -c . || true)"
+  if [ "$matches" -gt 1 ]; then
+    echo "$matches notification channels are named '$name'; delete the extras and rerun." >&2
+    exit 1
+  elif [ "$matches" -eq 0 ] && [ "$dry_run" -eq 0 ]; then
+    echo "No Slack notification channel is named '$name' in $PROJECT." \
+      "Slack channels can only be created in the console: open Monitoring > Alerting >" \
+      "Edit notification channels > Slack > Add new, authorise the workspace, invite" \
+      "\"Google Cloud Monitoring\" to $room, use that display name, and rerun." >&2
+    exit 1
+  fi
+  if [ "$dry_run" -eq 1 ]; then
+    # Only the lookup is probed; the channel's id is a placeholder.
+    channel_id="projects/$PROJECT/notificationChannels/CHANNEL_ID"
+  fi
+}
 
-# Posts to #data-team-engineering, so a colleague runs mirror/manual-refresh.sh.
-channel_filter="displayName=\"$MANUAL_REFRESH_SLACK_CHANNEL\" AND type=\"slack\""
-if [ "$dry_run" -eq 1 ]; then
-  probe "${G[@]}" beta monitoring channels list --filter "$channel_filter" --format 'value(name)' || true
-  channel=""
-else
-  channel="$("${G[@]}" beta monitoring channels list --filter "$channel_filter" --format 'value(name)')"
-fi
-channel_matches="$(printf '%s' "$channel" | grep -c . || true)"
-if [ "$channel_matches" -gt 1 ]; then
-  echo "$channel_matches notification channels are named '$MANUAL_REFRESH_SLACK_CHANNEL';" \
-    "delete the extras and rerun." >&2
-  exit 1
-elif [ "$channel_matches" -eq 0 ] && [ "$dry_run" -eq 0 ]; then
-  echo "No Slack notification channel is named '$MANUAL_REFRESH_SLACK_CHANNEL' in $PROJECT." \
-    "Slack channels can only be created in the console: open Monitoring > Alerting >" \
-    "Edit notification channels > Slack > Add new, authorise the workspace, invite" \
-    "\"Google Cloud Monitoring\" to #data-team-engineering, use that display name, and rerun." >&2
-  exit 1
-fi
-if [ "$dry_run" -eq 1 ]; then
-  # Only the lookup is probed; the channel's id is a placeholder.
-  channel="projects/$PROJECT/notificationChannels/CHANNEL_ID"
-fi
-# The policy file lists no channel; the copy deployed names this one.
-manual_policy="$stage/policy-manual-refresh-needed.json"
-python3 - "$here/policy-manual-refresh-needed.json" "$manual_policy" "$channel" <<'PY'
+# Create or update the policy in file $1, sent to the notification channel $2. The policy
+# file lists no channel; the copy deployed names this one.
+ensure_policy_with_channel() {
+  local source_file="$1" channel="$2" deployed
+  deployed="$stage/$(basename "$source_file")"
+  python3 - "$source_file" "$deployed" "$channel" <<'PY'
 import json
 import sys
 
@@ -414,8 +424,17 @@ policy["notificationChannels"] = [channel]
 with open(target, "w") as f:
     json.dump(policy, f, indent=2)
 PY
-echo "  (policy-manual-refresh-needed.json, sent to $channel)"
-ensure_policy "$here/policy-manual-refresh-needed.json" "$manual_policy"
+  echo "  ($(basename "$source_file"), sent to $channel)"
+  ensure_policy "$source_file" "$deployed"
+}
+
+# Posts to #one-data-platform-alerts, so a colleague checks the mirror.
+find_slack_channel "$OPS_ALERT_SLACK_CHANNEL" "#one-data-platform-alerts"
+ensure_policy_with_channel "$here/policy-not-succeeding.json" "$channel_id"
+
+# Posts to #data-team-engineering, so a colleague runs mirror/manual-refresh.sh.
+find_slack_channel "$MANUAL_REFRESH_SLACK_CHANNEL" "#data-team-engineering"
+ensure_policy_with_channel "$here/policy-manual-refresh-needed.json" "$channel_id"
 
 # --- First execution ------------------------------------------------------
 
