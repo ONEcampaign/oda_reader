@@ -54,6 +54,7 @@ docs = [
 ]
 mirror = [
     "boto3>=1.40.0",
+    "google-cloud-storage>=3.0",
 ]
 test = [
     "freezegun>=1.4.0",

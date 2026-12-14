@@ -581,8 +581,8 @@ ODA Reader decides which copy is newer by the `Last-Modified` dates OECD served 
 The cache records that date for every download, and the manifest records it for every mirror copy.
 The mirror's copy replaces a cached copy OECD last modified earlier, and equal dates keep the cached
 copy. When the manifest has no date for its copy, the cached copy's date is set against the time the
-mirror last saw OECD serve its copy, since a copy OECD modified before then is no newer than the
-one it was serving. A file cached before ODA
+mirror last confirmed its copy as OECD's current release, since a copy OECD modified before then is
+no newer than the mirror's. A file cached before ODA
 Reader 1.16.0, or taken from the mirror before the manifest recorded the date, has no date, so its
 download time stands in, as the bytes cannot postdate their download. A file put in with `register_bulk_file` stays whatever its date.
 

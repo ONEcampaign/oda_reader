@@ -4,21 +4,32 @@
 # Creates or updates, in order:
 #   - the APIs the job needs;
 #   - service account oda-mirror-refresher, with secretAccessor on the two R2 secrets;
+#   - staging bucket gs://prod-fin-observatory-oda-mirror-staging for manual refreshes
+#     (mirror/manual-refresh.sh), with uniform access, no public access, objects deleted
+#     after 7 days (staging-lifecycle.json), and objectUser for oda-mirror-refresher;
 #   - service account oda-mirror-builder, which Cloud Build runs as, with log writing, push
 #     to Artifact Registry repository cloud-run-source-deploy, and read on the source bucket;
 #   - the refresher image, built by Cloud Build from mirror/cloudrun/Dockerfile and tagged
 #     with the commit;
 #   - Cloud Run job oda-mirror-refresh, running that image;
+#   - Cloud Run job oda-mirror-ingest, running that image with its arguments fixed to
+#     --ingest-staged, as the same service account with the same secrets;
+#   - for the Google group in MANUAL_REFRESH_GROUP: create and read objects on the staging
+#     bucket, and run oda-mirror-ingest without overrides and wait for it; skipped with a
+#     warning while MANUAL_REFRESH_GROUP is empty;
 #   - service account oda-mirror-scheduler, with run.invoker on the job;
 #   - Cloud Scheduler job oda-mirror-refresh-daily, which runs the job at 05:30 UTC;
-#   - log-based counter metric oda_mirror_manifest_published, counting the JSON line
-#     the refresher prints when it publishes the manifest with every dataset refreshed;
-#   - the alert policies in policy-*.json, matched to existing policies by displayName;
+#   - log-based counter metric oda_mirror_current, counting the JSON line either job
+#     prints when it publishes the manifest with every dataset holding OECD's current
+#     release;
+#   - the alert policy in policy-not-succeeding.json, matched to an existing policy by
+#     displayName;
 #   - one execution of the job, without waiting for it.
 # Running it again updates each resource in place.
 #
-# The "Job not succeeding" policy fires when that metric has no points in 36 hours,
-# which is true of a job that has never run, so the script starts one at the end.
+# The "mirror not confirmed current" policy fires when that metric has had no points in
+# 24 hours for an hour running, which is true of a job that has never run, so the script
+# starts one at the end.
 #
 # The image is built from origin/main. The script refuses to run unless the checkout is
 # clean and HEAD is origin/main; --allow-unclean builds from the working tree as it is.
@@ -31,6 +42,9 @@ set -euo pipefail
 PROJECT="prod-fin-observatory"
 REGION="europe-west1"
 JOB="oda-mirror-refresh"
+# Runs only --ingest-staged, for mirror/manual-refresh.sh. Must match INGEST_JOB there
+# and the job names in policy-not-succeeding.json.
+INGEST_JOB="oda-mirror-ingest"
 SCHEDULER_JOB="oda-mirror-refresh-daily"
 SCHEDULE="30 5 * * *"
 RUNNER_SA_NAME="oda-mirror-refresher"
@@ -40,14 +54,21 @@ IMAGE_REPO="cloud-run-source-deploy"
 SECRET_ACCESS_KEY_ID="oda-mirror-r2-access-key-id"
 SECRET_SECRET_ACCESS_KEY="oda-mirror-r2-secret-access-key"
 R2_ACCOUNT_ID="8b994c58b2ba94f032bbe3bc3fd97d52"
-# Must match PUBLISHED_EVENT in scripts/mirror/refresh_oecd_mirror.py and the
+# Must match CURRENT_EVENT in scripts/mirror/refresh_oecd_mirror.py and the
 # metric name in policy-not-succeeding.json.
-PUBLISHED_METRIC="oda_mirror_manifest_published"
+CURRENT_METRIC="oda_mirror_current"
+# Must match DEFAULT_STAGING_BUCKET in scripts/mirror/refresh_oecd_mirror.py, which
+# mirror/manual-refresh.sh stages in. The job reads it from ODA_MIRROR_STAGING_BUCKET.
+STAGING_BUCKET_NAME="$PROJECT-oda-mirror-staging"
+# The Google group whose members may run mirror/manual-refresh.sh, as group@domain.
+# While empty, the script grants the group nothing and prints a warning.
+MANUAL_REFRESH_GROUP=""
 
 RUNNER_SA="$RUNNER_SA_NAME@$PROJECT.iam.gserviceaccount.com"
 SCHEDULER_SA="$SCHEDULER_SA_NAME@$PROJECT.iam.gserviceaccount.com"
 BUILDER_SA="$BUILDER_SA_NAME@$PROJECT.iam.gserviceaccount.com"
 BUILD_BUCKET="gs://${PROJECT}_cloudbuild"
+STAGING_BUCKET="gs://$STAGING_BUCKET_NAME"
 RUN_URI="https://run.googleapis.com/v2/projects/$PROJECT/locations/$REGION/jobs/$JOB:run"
 
 # The files the image needs, relative to the repository root.
@@ -60,7 +81,7 @@ for arg in "$@"; do
     --dry-run) dry_run=1 ;;
     --allow-unclean) allow_unclean=1 ;;
     -h | --help)
-      sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,39p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -148,7 +169,8 @@ G=(gcloud --project "$PROJECT" --quiet)
 
 run "${G[@]}" services enable \
   run.googleapis.com cloudbuild.googleapis.com artifactregistry.googleapis.com \
-  cloudscheduler.googleapis.com secretmanager.googleapis.com monitoring.googleapis.com
+  cloudscheduler.googleapis.com secretmanager.googleapis.com monitoring.googleapis.com \
+  storage.googleapis.com
 
 # --- Service accounts and secrets -----------------------------------------
 
@@ -182,6 +204,23 @@ for secret in "$SECRET_ACCESS_KEY_ID" "$SECRET_SECRET_ACCESS_KEY"; do
     --condition None
 done
 
+# --- Staging bucket -------------------------------------------------------
+
+# mirror/manual-refresh.sh stages OECD's files here, and the job's --ingest-staged
+# mode publishes them to R2 and deletes them. The lifecycle rule removes anything
+# left behind after 7 days.
+if ! probe "${G[@]}" storage buckets describe "$STAGING_BUCKET"; then
+  run "${G[@]}" storage buckets create "$STAGING_BUCKET" --location "$REGION" \
+    --uniform-bucket-level-access --public-access-prevention
+fi
+run "${G[@]}" storage buckets update "$STAGING_BUCKET" \
+  --lifecycle-file "$here/staging-lifecycle.json"
+# The ingest lists, reads and deletes staged objects. objectUser is the narrowest
+# predefined role with storage.objects.delete besides objectAdmin, which adds IAM
+# control over objects.
+run "${G[@]}" storage buckets add-iam-policy-binding "$STAGING_BUCKET" \
+  --member "serviceAccount:$RUNNER_SA" --role roles/storage.objectUser --format none
+
 # --- Image ----------------------------------------------------------------
 
 # Cloud Build runs as its own account because this project refuses the default
@@ -213,21 +252,54 @@ run "${G[@]}" builds submit "$stage" \
   --service-account "projects/$PROJECT/serviceAccounts/$BUILDER_SA" \
   --gcs-source-staging-dir "$BUILD_BUCKET/source"
 
-# --- Cloud Run job --------------------------------------------------------
+# --- Cloud Run jobs -------------------------------------------------------
 
-# Cloud Run keeps temporary files in memory, and the CRS file is 1.18 GB.
-# --max-retries 0 so a challenged run shows as one failed execution.
-run "${G[@]}" run jobs deploy "$JOB" \
-  --region "$REGION" \
-  --image "$IMAGE" \
-  --service-account "$RUNNER_SA" \
-  --memory 4Gi \
-  --cpu 2 \
-  --tasks 1 \
-  --max-retries 0 \
-  --task-timeout 3600s \
-  --set-env-vars "R2_ACCOUNT_ID=$R2_ACCOUNT_ID" \
+# Both jobs run the same image as the same account with the same secrets.
+# Cloud Run keeps temporary files in memory, and the CRS file is 1.18 GB, which an
+# ingest may copy too. --max-retries 0 so a challenged or rejected run shows as one
+# failed execution.
+job_flags=(
+  --region "$REGION"
+  --image "$IMAGE"
+  --service-account "$RUNNER_SA"
+  --memory 4Gi
+  --cpu 2
+  --tasks 1
+  --max-retries 0
+  --task-timeout 3600s
+  --set-env-vars "R2_ACCOUNT_ID=$R2_ACCOUNT_ID,ODA_MIRROR_STAGING_BUCKET=$STAGING_BUCKET_NAME"
   --set-secrets "R2_ACCESS_KEY_ID=$SECRET_ACCESS_KEY_ID:latest,R2_SECRET_ACCESS_KEY=$SECRET_SECRET_ACCESS_KEY:latest"
+)
+run "${G[@]}" run jobs deploy "$JOB" "${job_flags[@]}"
+# The group may run this job only as deployed, so its arguments are set here.
+run "${G[@]}" run jobs deploy "$INGEST_JOB" "${job_flags[@]}" --args=--ingest-staged
+
+# --- Manual refresh group -------------------------------------------------
+
+# Bound on the bucket and the ingest job, never the project or oda-mirror-refresh.
+# Bucket: objectCreator (storage.objects.create) stages files, and objectViewer
+# (storage.objects.get, storage.objects.list) lets `gcloud storage cp --no-clobber` look
+# up an object before it uploads, so a second run skips what the first staged.
+# objectCreator alone cannot overwrite or delete.
+# Job: jobsExecutor (run.jobs.run, run.executions.cancel) runs oda-mirror-ingest as
+# deployed. It lacks run.jobs.runWithOverrides, so the group cannot change the job's
+# arguments or environment, for example to point R2_ACCOUNT_ID at another host with
+# the R2 credentials. viewer adds run.jobs.get, run.executions.get and
+# run.operations.get, which `--wait` polls; it is the narrowest predefined Cloud Run
+# role with run.executions.get.
+if [ -z "$MANUAL_REFRESH_GROUP" ]; then
+  echo "WARNING: MANUAL_REFRESH_GROUP is empty, so no one can run mirror/manual-refresh.sh" \
+    "except accounts that already hold these roles. Set it in $0 and rerun." >&2
+else
+  for role in roles/storage.objectCreator roles/storage.objectViewer; do
+    run "${G[@]}" storage buckets add-iam-policy-binding "$STAGING_BUCKET" \
+      --member "group:$MANUAL_REFRESH_GROUP" --role "$role" --format none
+  done
+  for role in roles/run.jobsExecutor roles/run.viewer; do
+    run "${G[@]}" run jobs add-iam-policy-binding "$INGEST_JOB" \
+      --region "$REGION" --member "group:$MANUAL_REFRESH_GROUP" --role "$role" --format none
+  done
+fi
 
 # --- Scheduler ------------------------------------------------------------
 
@@ -252,50 +324,38 @@ fi
 
 # --- Log-based metric -----------------------------------------------------
 
-# Counts publishes, so a --dry-run or --prune execution that exits 0 does not
-# reset the "Job not succeeding" alert.
+# Counts runs of either job that found every dataset current, so a --dry-run or
+# --prune execution that exits 0 does not close the "mirror not confirmed current"
+# alert, and a manual refresh does.
 metric_flags=(
-  --description "Manifest publishes by $JOB with every dataset refreshed"
-  --log-filter "resource.type=\"cloud_run_job\" AND resource.labels.job_name=\"$JOB\" AND jsonPayload.event=\"$PUBLISHED_METRIC\""
+  --description "Runs of $JOB or $INGEST_JOB that confirmed the mirror holds OECD's current release of every dataset"
+  --log-filter "resource.type=\"cloud_run_job\" AND (resource.labels.job_name=\"$JOB\" OR resource.labels.job_name=\"$INGEST_JOB\") AND jsonPayload.event=\"$CURRENT_METRIC\""
 )
-if probe "${G[@]}" logging metrics describe "$PUBLISHED_METRIC"; then
-  run "${G[@]}" logging metrics update "$PUBLISHED_METRIC" "${metric_flags[@]}"
+if probe "${G[@]}" logging metrics describe "$CURRENT_METRIC"; then
+  run "${G[@]}" logging metrics update "$CURRENT_METRIC" "${metric_flags[@]}"
 else
-  run "${G[@]}" logging metrics create "$PUBLISHED_METRIC" "${metric_flags[@]}"
+  run "${G[@]}" logging metrics create "$CURRENT_METRIC" "${metric_flags[@]}"
 fi
 
-# --- Alert policies -------------------------------------------------------
+# --- Alert policy ---------------------------------------------------------
 
-policy_count=0
-for policy_file in "$here"/policy-*.json; do
-  [ -f "$policy_file" ] || continue
-  display_name="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["displayName"])' "$policy_file")"
-  filter="displayName=\"$display_name\""
-  if [ "$dry_run" -eq 1 ]; then
-    probe "${G[@]}" monitoring policies list --filter "$filter" --format 'value(name)' || true
-    existing=""
-  else
-    existing="$("${G[@]}" monitoring policies list --filter "$filter" --format 'value(name)')"
-  fi
-  matches="$(printf '%s' "$existing" | grep -c . || true)"
-  if [ "$matches" -gt 1 ]; then
-    echo "$matches alert policies are named '$display_name'; delete the extras and rerun." >&2
-    exit 1
-  elif [ "$matches" -eq 1 ]; then
-    run "${G[@]}" monitoring policies update "$existing" --policy-from-file "$policy_file"
-  else
-    run "${G[@]}" monitoring policies create --policy-from-file "$policy_file"
-  fi
-  policy_count=$((policy_count + 1))
-done
-if [ "$policy_count" -eq 0 ]; then
-  echo "Found no policy-*.json in $here." >&2
-  exit 1
-fi
+policy_file="$here/policy-not-succeeding.json"
+display_name="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["displayName"])' "$policy_file")"
+filter="displayName=\"$display_name\""
 if [ "$dry_run" -eq 1 ]; then
-  echo "Printed the commands for $policy_count alert policies."
+  probe "${G[@]}" monitoring policies list --filter "$filter" --format 'value(name)' || true
+  existing=""
 else
-  echo "Applied $policy_count alert policies."
+  existing="$("${G[@]}" monitoring policies list --filter "$filter" --format 'value(name)')"
+fi
+matches="$(printf '%s' "$existing" | grep -c . || true)"
+if [ "$matches" -gt 1 ]; then
+  echo "$matches alert policies are named '$display_name'; delete the extras and rerun." >&2
+  exit 1
+elif [ "$matches" -eq 1 ]; then
+  run "${G[@]}" monitoring policies update "$existing" --policy-from-file "$policy_file"
+else
+  run "${G[@]}" monitoring policies create --policy-from-file "$policy_file"
 fi
 
 # --- First execution ------------------------------------------------------
