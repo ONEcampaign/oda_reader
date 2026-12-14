@@ -142,7 +142,7 @@ OECD's file server challenges the Cloud Run job on most files, so the job cannot
 - Clone the repository: `git clone https://github.com/ONEcampaign/oda_reader.git`.
 - Install [uv](https://docs.astral.sh/uv/) and the [Google Cloud CLI](https://cloud.google.com/sdk/docs/install).
 - Log in with `gcloud auth login`.
-- Ask a maintainer to add your account to the Google group named in `MANUAL_REFRESH_GROUP` in `cloudrun/deploy.sh`. The group may create and read objects in the staging bucket `gs://prod-fin-observatory-oda-mirror-staging`, which it cannot overwrite or delete, and run the job `oda-mirror-ingest` as deployed and read its executions. It cannot change that job's arguments or environment, and has no role on `oda-mirror-refresh`, the R2 secrets, or the project.
+- Ask a maintainer to add your account to the Google group `dfo-mirror-refreshers@one.org`, set as `MANUAL_REFRESH_GROUP` in `cloudrun/deploy.sh`. The group may create and read objects in the staging bucket `gs://prod-fin-observatory-oda-mirror-staging`, which it cannot overwrite or delete, and run the job `oda-mirror-ingest` as deployed and read its executions. It cannot change that job's arguments or environment, and has no role on `oda-mirror-refresh`, the R2 secrets, or the project.
 
 No Cloudflare or R2 credentials are needed.
 
