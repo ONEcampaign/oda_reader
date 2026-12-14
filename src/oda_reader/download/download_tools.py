@@ -35,6 +35,7 @@ from oda_reader.common import (
     API_RATE_LIMITER,
     _get_response_content,
     _get_response_text,
+    _reject_url_save_path,
     api_response_to_df,
 )
 from oda_reader.download.query_builder import QueryBuilder
@@ -555,6 +556,7 @@ def _save_or_return_parquet_files_from_content(
         list[pd.DataFrame] | Iterator[pd.DataFrame] | None
     """
 
+    _reject_url_save_path(save_to_path, name="save_to_path")
     save_to_path = Path(save_to_path).expanduser().resolve() if save_to_path else None
 
     with _open_zip(response_content=response_content) as z:
@@ -700,6 +702,7 @@ def _save_or_return_bare_parquet(
     """
     dest_name = Path(urlsplit(url).path).name or f"{parquet_path.name}.parquet"
 
+    _reject_url_save_path(save_to_path, name="save_to_path")
     if save_to_path:
         dest_dir = Path(save_to_path).expanduser().resolve()
         dest_dir.mkdir(parents=True, exist_ok=True)
@@ -747,6 +750,7 @@ def _save_or_return_excel_files_from_content(
     Returns:
         pd.DataFrame | None: The extracted DataFrame if not saving, else None.
     """
+    _reject_url_save_path(save_to_path, name="save_to_path")
     save_to_path = Path(save_to_path).expanduser().resolve() if save_to_path else None
 
     with zipfile.ZipFile(io.BytesIO(response_content)) as z:

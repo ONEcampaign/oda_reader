@@ -1,4 +1,5 @@
 import logging
+import re
 from copy import deepcopy
 from io import StringIO
 from pathlib import Path
@@ -18,6 +19,25 @@ from oda_reader._http_primitives import (
     get_response_text as _get_response_text,
 )
 from oda_reader._logging import LEGACY_LOGGER_NAME
+
+_URL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+
+
+def _reject_url_save_path(save_to_path: Path | str | None, *, name: str) -> None:
+    """Raise ValueError if *save_to_path* is a URL such as ``gs://bucket/x``.
+
+    Saving writes to the local file system; a URL would be taken as a relative
+    path and create a local directory named after its scheme.
+
+    Args:
+        save_to_path: The value of the caller's save path argument.
+        name: The argument name, used in the error message.
+    """
+    if save_to_path is not None and _URL_SCHEME_RE.match(str(save_to_path)):
+        raise ValueError(
+            f"{name} must be a local path, not a URL: {str(save_to_path)!r}."
+        )
+
 
 # Re-exports of rate-limiting primitives. They live in _http_primitives
 # to break a circular import with version_discovery; this module is the

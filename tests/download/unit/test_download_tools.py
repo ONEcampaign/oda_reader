@@ -1,5 +1,6 @@
 """Unit tests for download tools with mocked API responses."""
 
+import contextlib
 import io
 import logging
 import warnings
@@ -13,10 +14,13 @@ import pytest
 import requests
 
 from oda_reader import BulkDownloadChallengeError as PublicBulkDownloadChallengeError
+from oda_reader import crdf
 from oda_reader._cache.lease import release_lease, take_lease
 from oda_reader._cache.manager import CacheManager
 from oda_reader._logging import _warn_once
+from oda_reader.aiddata import download_aiddata
 from oda_reader.common import get_data_from_api
+from oda_reader.crdf import download_crdf_file
 from oda_reader.download import download_tools as dt
 from oda_reader.download.download_tools import (
     _WARNED_REVALIDATION_URLS,
@@ -2581,3 +2585,46 @@ class TestLazyIteratorCorruptionEviction:
         combined = pd.concat(chunks, ignore_index=True)
         assert len(combined) == 2
         assert combined["col1"].tolist() == [1, 4]
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda p: _save_or_return_parquet_files_from_content(b"", save_to_path=p),
+        lambda p: dt._save_or_return_bare_parquet(
+            Path("x.parquet"), "https://h/x.parquet", save_to_path=p
+        ),
+        lambda p: dt._save_or_return_excel_files_from_content(b"", save_to_path=p),
+        lambda p: download_aiddata(save_to_path=p),
+    ],
+    ids=["zip", "bare_parquet", "excel", "aiddata"],
+)
+def test_url_save_to_path_is_rejected_and_writes_nothing(call, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+
+    with pytest.raises(ValueError):
+        call("gs://bucket/x")
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_crdf_url_save_to_path_is_rejected_and_writes_nothing(tmp_path, monkeypatch):
+    """The file is listed and cached, so only the path check can stop the copy."""
+    cached = tmp_path / "cached.xlsx"
+    cached.write_bytes(b"x")
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    monkeypatch.chdir(workdir)
+    monkeypatch.setattr(
+        crdf,
+        "list_crdf_files",
+        lambda: pd.DataFrame({"name": ["x.xlsx"], "url": ["https://h/x.xlsx"]}),
+    )
+    monkeypatch.setattr(
+        crdf, "_fetch", lambda url: contextlib.nullcontext((cached, None, None))
+    )
+
+    with pytest.raises(ValueError):
+        download_crdf_file("x.xlsx", "gs://bucket/x")
+
+    assert list(workdir.iterdir()) == []

@@ -1,5 +1,11 @@
 # Changelog for oda_reader
 
+## Unreleased
+
+- **A `save_to_path` that is a URL such as `gs://bucket/x` raises `ValueError`.** It used to be
+  read as a relative path and wrote a local `gs:` directory. The check covers the bulk download
+  functions, `download_aiddata` (which had no check) and `download_crdf_file`.
+
 ## 1.16.0 (2026-10-29)
 
 - **`scan()`, `lease()` and `release()` accept `"dac2b"`.** DAC2B is converted from its zipped CSV
