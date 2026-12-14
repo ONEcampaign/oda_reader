@@ -31,7 +31,7 @@ The Cloud Run job `oda-mirror-refresh` in `prod-fin-observatory` (europe-west1) 
 
 ### Deploy
 
-`cloudrun/deploy.sh` creates or updates every resource: the APIs, both service accounts and their roles, the job, the scheduler job, and the two alert policies. It builds the image with Cloud Build from `cloudrun/Dockerfile`, so it needs no local Docker. Run it from a clean checkout of `origin/main`, after each release that changes `oda_reader` or the refresher:
+`cloudrun/deploy.sh` creates or updates every resource: the APIs, both service accounts and their roles, the job, the scheduler job, the log-based metric `oda_mirror_manifest_published`, and the two alert policies. It builds the image with Cloud Build from `cloudrun/Dockerfile`, so it needs no local Docker. Run it from a clean checkout of `origin/main`, after each release that changes `oda_reader` or the refresher:
 
 ```bash
 git fetch origin && git checkout --detach origin/main
@@ -39,9 +39,9 @@ mirror/cloudrun/deploy.sh --dry-run   # print every gcloud command
 mirror/cloudrun/deploy.sh
 ```
 
-The script ends by starting one execution of the job without waiting for it. The `Job not succeeding` alert fires when no execution has succeeded in 36 hours, which holds for a job that has never run, so without that first run the alert would fire within an hour of the first deploy. Check that the execution succeeded with `gcloud run jobs executions list --job oda-mirror-refresh --region europe-west1 --project prod-fin-observatory --limit 1`.
+The script ends by starting one execution of the job without waiting for it. The `Job not succeeding` alert fires when no execution has published the manifest with every dataset refreshed in 36 hours, which holds for a job that has never run, so without that first run the alert would fire within an hour of the first deploy. Check that the execution succeeded with `gcloud run jobs executions list --job oda-mirror-refresh --region europe-west1 --project prod-fin-observatory --limit 1`.
 
-The script refuses a checkout with uncommitted changes or a `HEAD` other than `origin/main`. `--allow-unclean` builds from the working tree as it is. The deploying account needs to manage Cloud Run, Cloud Scheduler, IAM service accounts, Secret Manager policies, and Monitoring alert policies in the project.
+The script refuses a checkout with uncommitted changes or a `HEAD` other than `origin/main`. `--allow-unclean` builds from the working tree as it is. The deploying account needs to manage Cloud Run, Cloud Scheduler, IAM service accounts, Secret Manager policies, log-based metrics, and Monitoring alert policies in the project.
 
 To build and try the image locally from the repository root:
 
@@ -57,18 +57,18 @@ gcloud run jobs execute oda-mirror-refresh --region europe-west1 --project prod-
 gcloud run jobs execute oda-mirror-refresh --region europe-west1 --project prod-fin-observatory --args=--dry-run
 ```
 
-Arguments after `--args` go to the refresher, comma-separated, for example `--args=--dataset,dac1`.
+Arguments after `--args` go to the refresher, comma-separated, for example `--args=--dataset,dac1` or `--args=--prune`.
 
 ### Alerts
 
 Two alert policies email `dfo-alerts@one.org`. Their text, in `cloudrun/policy-*.json`, carries the steps below.
 
 - `oda-mirror-refresh Job execution failed` fires when an execution exits non-zero, usually because OECD challenged one or more files or a run found another run's lease. It closes after an hour.
-- `oda-mirror-refresh Job not succeeding` fires when no execution has succeeded for 36 hours, which covers a failed run that nobody fixed and a scheduler that stopped starting the job. It closes after seven days or when a run succeeds.
+- `oda-mirror-refresh Job not succeeding` fires when no execution has published the manifest with every dataset refreshed for 36 hours, which covers a failed run that nobody fixed and a scheduler that stopped starting the job. Such a publish prints one JSON line with `"event": "oda_mirror_manifest_published"`, and the log-based metric of the same name counts those lines. An execution with `--dry-run` or `--prune` publishes nothing and leaves the alert open. A run limited with `--dataset` that refreshes every dataset it names counts as a publish. Cloud Monitoring closes the incident once the condition stops holding: the policy is evaluated hourly, so it closes about two hours after the next publish. The policy sets no `autoClose`, because Cloud Monitoring does not apply one to PromQL conditions.
 
 To respond:
 
-1. Check whether the mirror is already current, since the 09:30 laptop run may have refreshed it. A laptop success does not close a Cloud Run alert. The next successful execution does.
+1. Check whether the mirror is already current, since the 09:30 laptop run may have refreshed it. A laptop success does not close a Cloud Run alert. The next Cloud Run execution that publishes does, about two hours later.
 
    ```bash
    curl -s https://bulk.developmentfinance.org/oecd/manifest.json | jq '.generated_at, [.files[] | .checked_at]'
@@ -87,7 +87,7 @@ To respond:
 
 1. Only if the logs show a Cloudflare challenge, run `mirror/refresher/run-refresh.sh` from a clone of `main` on a Mac that holds the Keychain items, and check `~/Library/Logs/oda-mirror-refresh.log` for exit code 0.
 
-A run that stops with `Another refresh holds locks/oecd-refresh.json` found another run's lease. The message names the holder and the expiry time. Either that run is still going, or it was killed before it released the lease, for example by the job's one-hour timeout. Wait for the running one to finish, or retry after the expiry time. The section below says how to clear a lease by hand.
+A run that stops with `Another refresh holds locks/oecd-refresh.json` found another run's lease, which may belong to a prune. The message names the holder and the expiry time. Either that run is still going, or it was killed before it released the lease, for example by the job's one-hour timeout. Wait for the running one to finish, or retry after the expiry time. The section below says how to clear a lease by hand.
 
 ## Run the refresher by hand
 
@@ -104,13 +104,28 @@ uv run --group mirror python -m scripts.mirror.refresh_oecd_mirror [--dry-run] [
 
 A run probes each file's version token and downloads only files whose token changed or whose object is missing from the bucket or differs from the recorded size. It refuses a download that is not a whole zip or parquet file. It exits 1 if any dataset failed, after refreshing the others. A failed dataset keeps its previous manifest entry.
 
-One run at a time holds the lease `locks/oecd-refresh.json` in the bucket, which records the run's owner id, host, start time, and expiry 90 minutes later. That is longer than the job's one-hour timeout, and short enough that a lease left by a killed 05:30 UTC run has expired before the 09:30 laptop run, summer or winter. A second run that finds a live lease exits 1 with the holder and expiry in its message and writes nothing. A run publishes the manifest only if no other process changed it since the run read it, and otherwise exits 1 without publishing or deleting anything. A run that crashes leaves its lease live until it expires. If you are sure no refresh is running, clear it from `mirror/worker` with `npx wrangler r2 object delete developmentfinance-bulk/locks/oecd-refresh.json --remote`.
+A refresh deletes nothing. Objects it replaced stay in the bucket until a prune removes them, described in the next section.
+
+One run at a time, refresh or prune, holds the lease `locks/oecd-refresh.json` in the bucket, which records the run's owner id, host, start time, and expiry 90 minutes later. That is longer than the job's one-hour timeout, and short enough that a lease left by a killed 05:30 UTC run has expired before the 09:30 laptop run, summer or winter. A second run that finds a live lease exits 1 with the holder and expiry in its message and writes nothing. A run publishes the manifest only if no other process changed it since the run read it, and otherwise exits 1 without publishing or deleting anything. A run that crashes leaves its lease live until it expires. If you are sure no refresh is running, clear it from `mirror/worker` with `npx wrangler r2 object delete developmentfinance-bulk/locks/oecd-refresh.json --remote`.
 
 To run the same wrapper the daily job uses, which reads the Keychain and writes the log:
 
 ```bash
 mirror/refresher/run-refresh.sh [--dry-run]
 ```
+
+## Prune old objects
+
+Nothing deletes objects on a schedule. Each replaced file leaves its old object behind, so the bucket grows by the size of every file OECD republishes. Prune by hand when the bucket's size matters, for example once a quarter, with the same environment as above:
+
+```bash
+uv run --group mirror python -m scripts.mirror.refresh_oecd_mirror --prune --dry-run
+uv run --group mirror python -m scripts.mirror.refresh_oecd_mirror --prune
+```
+
+The dry run lists the keys a prune would delete and writes nothing. A prune takes the lease, reads the live manifest and its ETag, and deletes each dataset's objects that the manifest does not name and that were written more than seven days ago. Before each delete it checks that the manifest still has the ETag it read and that the lease is still its own. At the first change it stops and exits 1, deleting nothing more, so it never removes an object a newly published manifest names. Run it again once the other run has finished. `--dataset` limits a prune as it limits a refresh. With no manifest in the bucket, a prune deletes nothing.
+
+From Cloud Run, run `gcloud run jobs execute oda-mirror-refresh --region europe-west1 --project prod-fin-observatory --args=--prune --wait`.
 
 ## Laptop fallback job
 
@@ -154,4 +169,4 @@ The Worker allows 30 file requests and 120 other requests (the manifest and ever
 
 ## Bucket layout
 
-Objects are `oecd/<dataset>/<sha256><extension>`, immutable and cached for a year. The manifest, `oecd/manifest.json`, is cached for five minutes and written last in each run, so a reader never sees an entry whose object is missing. The bucket keeps each dataset's current and previous object, and any object written in the last 24 hours. The bucket is private, and only the Worker serves it publicly.
+Objects are `oecd/<dataset>/<sha256><extension>`, immutable and cached for a year. The manifest, `oecd/manifest.json`, is cached for five minutes and written last in each run, so a reader never sees an entry whose object is missing. A refresh deletes nothing, and a prune keeps every object the live manifest names and any object written in the last seven days. The bucket is private, and only the Worker serves it publicly.

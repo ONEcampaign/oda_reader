@@ -7,11 +7,13 @@
 #   - Cloud Run job oda-mirror-refresh, built by Cloud Build from mirror/cloudrun/Dockerfile;
 #   - service account oda-mirror-scheduler, with run.invoker on the job;
 #   - Cloud Scheduler job oda-mirror-refresh-daily, which runs the job at 05:30 UTC;
+#   - log-based counter metric oda_mirror_manifest_published, counting the JSON line
+#     the refresher prints when it publishes the manifest with every dataset refreshed;
 #   - the alert policies in policy-*.json, matched to existing policies by displayName;
 #   - one execution of the job, without waiting for it.
 # Running it again updates each resource in place.
 #
-# The "Job not succeeding" policy fires when no execution has succeeded in 36 hours,
+# The "Job not succeeding" policy fires when that metric has no points in 36 hours,
 # which is true of a job that has never run, so the script starts one at the end.
 #
 # The image is built from origin/main. The script refuses to run unless the checkout is
@@ -32,6 +34,9 @@ SCHEDULER_SA_NAME="oda-mirror-scheduler"
 SECRET_ACCESS_KEY_ID="oda-mirror-r2-access-key-id"
 SECRET_SECRET_ACCESS_KEY="oda-mirror-r2-secret-access-key"
 R2_ACCOUNT_ID="8b994c58b2ba94f032bbe3bc3fd97d52"
+# Must match PUBLISHED_EVENT in scripts/mirror/refresh_oecd_mirror.py and the
+# metric name in policy-not-succeeding.json.
+PUBLISHED_METRIC="oda_mirror_manifest_published"
 
 RUNNER_SA="$RUNNER_SA_NAME@$PROJECT.iam.gserviceaccount.com"
 SCHEDULER_SA="$SCHEDULER_SA_NAME@$PROJECT.iam.gserviceaccount.com"
@@ -47,7 +52,7 @@ for arg in "$@"; do
     --dry-run) dry_run=1 ;;
     --allow-unclean) allow_unclean=1 ;;
     -h | --help)
-      sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -200,6 +205,20 @@ if probe "${G[@]}" scheduler jobs describe "$SCHEDULER_JOB" --location "$REGION"
   run "${G[@]}" scheduler jobs update http "$SCHEDULER_JOB" "${scheduler_flags[@]}"
 else
   run "${G[@]}" scheduler jobs create http "$SCHEDULER_JOB" "${scheduler_flags[@]}"
+fi
+
+# --- Log-based metric -----------------------------------------------------
+
+# Counts publishes, so a --dry-run or --prune execution that exits 0 does not
+# reset the "Job not succeeding" alert.
+metric_flags=(
+  --description "Manifest publishes by $JOB with every dataset refreshed"
+  --log-filter "resource.type=\"cloud_run_job\" AND resource.labels.job_name=\"$JOB\" AND jsonPayload.event=\"$PUBLISHED_METRIC\""
+)
+if probe "${G[@]}" logging metrics describe "$PUBLISHED_METRIC"; then
+  run "${G[@]}" logging metrics update "$PUBLISHED_METRIC" "${metric_flags[@]}"
+else
+  run "${G[@]}" logging metrics create "$PUBLISHED_METRIC" "${metric_flags[@]}"
 fi
 
 # --- Alert policies -------------------------------------------------------
