@@ -9,10 +9,11 @@ from oda_reader._cache import cache_info
 from oda_reader.common import _reject_url_save_path
 from oda_reader.download.download_tools import (
     MULTI_FLOW_URL,
-    bulk_download_parquet,
+    BulkProbe,
+    _bulk_download_parquet,
+    _resolve_and_probe_bulk_file,
     download,
     get_bulk_file_url,
-    get_bulk_file_url_with_version,
 )
 
 logger = logging.getLogger(__name__)
@@ -69,23 +70,22 @@ def bulk_download_multisystem(
     """
 
     _reject_url_save_path(save_to_path, name="save_to_path")
-
-    url, version = (
-        (None, None)
+    url, probe = (
+        (None, BulkProbe(None))
         if offline
-        else get_bulk_file_url_with_version(
+        else _resolve_and_probe_bulk_file(
             flow_url=MULTI_FLOW_URL, label=MULTISYSTEM_BULK_LABEL
         )
     )
 
-    return bulk_download_parquet(
+    return _bulk_download_parquet(
         url=url,
         save_to_path=save_to_path,
         as_iterator=as_iterator,
         use_raw_cache=use_raw_cache,
         flow_url=MULTI_FLOW_URL,
         label=MULTISYSTEM_BULK_LABEL,
-        version=version,
+        probe=probe,
         offline=offline,
     )
 

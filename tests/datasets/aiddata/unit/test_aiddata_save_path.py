@@ -58,7 +58,7 @@ def test_file_as_parent_is_rejected_before_fetch(tmp_path, no_fetch):
 def test_public_bulk_functions_reject_url_before_resolving(
     module, name, args, monkeypatch
 ):
-    monkeypatch.setattr(module, "get_bulk_file_url_with_version", _no_fetch)
-    monkeypatch.setattr(module, "bulk_download_parquet", _no_fetch)
+    monkeypatch.setattr(module, "_resolve_and_probe_bulk_file", _no_fetch)
+    monkeypatch.setattr(module, "_bulk_download_parquet", _no_fetch)
     with pytest.raises(ValueError):
         getattr(module, name)(*args, save_to_path="gs://bucket/x")
