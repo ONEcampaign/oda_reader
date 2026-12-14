@@ -1,0 +1,8 @@
+# Build config for deploy.sh: builds the refresher image and pushes it as _IMAGE.
+# Logs go to Cloud Logging only, so the build account needs no log bucket.
+steps:
+  - name: gcr.io/cloud-builders/docker
+    args: ["build", "-t", "${_IMAGE}", "."]
+images: ["${_IMAGE}"]
+options:
+  logging: CLOUD_LOGGING_ONLY

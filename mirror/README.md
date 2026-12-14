@@ -31,7 +31,7 @@ The Cloud Run job `oda-mirror-refresh` in `prod-fin-observatory` (europe-west1) 
 
 ### Deploy
 
-`cloudrun/deploy.sh` creates or updates every resource: the APIs, both service accounts and their roles, the job, the scheduler job, the log-based metric `oda_mirror_manifest_published`, and the two alert policies. It builds the image with Cloud Build from `cloudrun/Dockerfile`, so it needs no local Docker. Run it from a clean checkout of `origin/main`, after each release that changes `oda_reader` or the refresher:
+`cloudrun/deploy.sh` creates or updates every resource: the APIs, the three service accounts and their roles, the job, the scheduler job, the log-based metric `oda_mirror_manifest_published`, and the two alert policies. It builds the image with Cloud Build from `cloudrun/Dockerfile`, running as the service account `oda-mirror-builder`, pushes it to the Artifact Registry repository `cloud-run-source-deploy` tagged with the commit, and deploys the job from that image, so it needs no local Docker. Run it from a clean checkout of `origin/main`, after each release that changes `oda_reader` or the refresher:
 
 ```bash
 git fetch origin && git checkout --detach origin/main
