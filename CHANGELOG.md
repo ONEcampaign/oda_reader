@@ -1,5 +1,13 @@
 # Changelog for oda_reader
 
+## 1.17.0 (unreleased)
+
+- **Adds `label_release()`, which returns the release id OECD appends to a bulk dataset's
+  annotation label**, such as `v20261006`, with one request for the dataflow annotations and no
+  download, or `None` for DAC1, DAC2A and DAC2B, whose labels carry none.
+  `ScannedTable.label_release` and `BulkFileInfo.label_release` carry Multisystem's id as well
+  as CRS's, and `published` can differ from the date in either.
+
 ## 1.16.0 (2026-10-29)
 
 - **`scan()`, `lease()` and `release()` accept `"dac2b"`.** DAC2B is converted from its zipped CSV
