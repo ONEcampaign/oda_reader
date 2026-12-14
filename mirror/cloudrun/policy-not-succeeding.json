@@ -18,7 +18,5 @@
     }
   ],
   "enabled": true,
-  "notificationChannels": [
-    "projects/prod-fin-observatory/notificationChannels/11474890588894136266"
-  ]
+  "notificationChannels": []
 }
