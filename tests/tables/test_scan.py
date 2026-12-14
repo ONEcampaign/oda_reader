@@ -17,6 +17,7 @@ import pytest
 
 import oda_reader
 from oda_reader import (
+    BulkFileInfo,
     BulkFileNotCachedError,
     cache_info,
     label_release,
@@ -913,6 +914,8 @@ class TestRelease:
                 "registered-mirror-bytes",
                 f"sha256:{hashlib.sha256(_ZIPS['dac1'].read_bytes()).hexdigest()}",
             ),
+            ("Mon, 05 Oct 2026 08:00:00 GMT", "etag-dac1-mirror"),
+            ("Fri, 09 Oct 2026 08:00:00 GMT", "etag-dac1-1"),
         ],
         ids=[
             "no-copy",
@@ -921,6 +924,10 @@ class TestRelease:
             "mirror-bytes-older-than-check",
             "registered-older-than-check",
             "registered-mirror-bytes",
+            # OECD's dates, against the mirror copy's 8 October: the
+            # older copy was downloaded after the check, the newer before.
+            "upstream-older-than-mirror",
+            "upstream-newer-than-mirror",
         ],
     )
     def test_online_without_a_host_token_asks_the_mirror(
@@ -939,6 +946,11 @@ class TestRelease:
                 _ZIPS["dac2a"], dataset="dac1", url=_URLS["dac1"], version=expected
             )
             _age_records(days=2)
+        elif cache is not None and cache.endswith("GMT"):
+            host.payloads = {**host.payloads, "dac1": _ZIPS["dac2a"]}
+            host.last_modified = cache
+            scan("dac1")
+            _age_records(days=0 if cache.startswith("Mon") else 2)
         elif cache is not None:
             if cache == "downloaded-before-check":
                 # Bytes other than the mirror's, so only its token can match.
@@ -966,17 +978,26 @@ class TestRelease:
         assert token == mirror_copy.token
         assert scan("dac1").release == token
 
+    @pytest.mark.parametrize("cached_by", [None, "mirror", "oecd"])
     @pytest.mark.parametrize(
         ("mirrored", "warns"), [("v20261006", True), ("v20261106", False)]
     )
     def test_challenged_release_warns_when_the_mirror_lags_the_annotation(
-        self, host, mirror_copy, caplog, mirrored, warns
+        self, host, mirror_copy, caplog, mirrored, warns, cached_by
     ):
         host.label_releases["dac1"] = "v20261106"
         download_tools.fetch_manifest.return_value.files[_URLS["dac1"]] = (
             dataclasses.replace(mirror_copy, label_release=mirrored)
         )
+        if cached_by == "oecd":
+            # OECD's own copy of the file the mirror holds, which cannot lag.
+            host.tokens["dac1"] = mirror_copy.token
+            scan("dac1")
+            warns = False
         host.challenged.add("dac1")
+        if cached_by == "mirror":
+            scan("dac1")
+        caplog.clear()
 
         with caplog.at_level(logging.WARNING, logger="oda_reader.download.mirror"):
             token = release("dac1")
@@ -1088,6 +1109,15 @@ def test_cache_info_lists_bulk_files(host, dataset):
     # A CRS hard link shares the cached file's disk space.
     assert info.derived_bytes == (0 if dataset == "crs" else table.path.stat().st_size)
     assert info.stale is False
+    assert info.source == "download"
+
+
+@pytest.mark.unit
+def test_bulk_file_info_takes_its_1_16_arguments():
+    info = BulkFileInfo(
+        "crs", "etag-1", None, datetime.now(UTC), 10, 0, False, Path("CRS.parquet")
+    )
+
     assert info.source == "download"
 
 

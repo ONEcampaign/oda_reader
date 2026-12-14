@@ -10,9 +10,12 @@
   SHA-256 in the mirror's manifest and cached under OECD's URL and release token, so `scan()`,
   `lease()`, `release()` and the bulk readers treat it as OECD's file. A request OECD answers
   never reads the mirror. A cached copy newer than the mirror's and a file put in with
-  `register_bulk_file` stay in place. When the cache holds the mirror's copy and OECD announces a
-  newer file it will not serve, the call serves the cached copy with a warning naming both
-  versions. When the mirror cannot serve the file the call raises OECD's refusal,
+  `register_bulk_file` stay in place. OECD's `Last-Modified` dates for the two copies decide which
+  is newer, and a file cached before 1.16.0, which has no date, is judged by its download time.
+  When the cache holds the mirror's copy and OECD refuses the download, the call checks the cached
+  file's SHA-256 and serves it with a warning, keeping its source, expiry and any registration. The
+  warning names both versions when OECD announces a newer file. A cached file that does not match
+  is replaced by a checked download of the mirror's copy. When the mirror cannot serve the file the call raises OECD's refusal,
   `BulkDownloadChallengeError` or `BulkDownloadHTTPError`, with a note saying why. A mirror copy
   usually lags OECD by under a day, but a dataset the refresher cannot refresh keeps its last copy
   until it can, and ODA Reader sets no age limit. The warning logged on each use of a mirror copy
@@ -20,7 +23,8 @@
   mirror, and an `https` base URL points it elsewhere. Any other value raises `ValueError` on an
   online read.
 - **`cache_info()` reports where each file came from.** `BulkFileInfo` gains `source`, one of
-  `"download"`, `"mirror"` and `"registered"`.
+  `"download"`, `"mirror"` and `"registered"`. It is the last field and defaults to `"download"`,
+  so a `BulkFileInfo` built with the 1.16.0 arguments still works.
 - **`release()` returns the mirror's token when OECD's file server refuses its version
   request** and the cache holds neither a newer copy nor the mirror's own bytes. With nothing
   cached, it no longer raises `BulkFileNotCachedError` when the mirror holds the file. Online,
@@ -36,15 +40,22 @@
   `BulkFileInfo.published` give its date for a mirror copy, as they do for a download from OECD.
   It is `None` for a copy taken from the mirror before the manifest recorded the header.
 - **Warns when the mirror's copy is of an older release than OECD's annotation names.** When OECD
-  refuses the version request and the mirror's copy is served or its token reported, `scan()`,
-  `lease()`, `release()` and the bulk readers compare the mirror's `label_release` with the id in
-  OECD's annotation label. They log a warning when the mirror's id is older, or when either id is
-  not of the form `vYYYYMMDD` or `vYYYYMMDD-N`, and the warning gives the time the mirror last saw
-  OECD serve its copy. DAC1, DAC2A and DAC2B labels carry no id, so they get no warning.
-- `Delivery` is a frozen dataclass and gains `source`, `"download"` or `"mirror"`, and
-  `content_hash`, the `sha256:<hex>` digest of the bytes when the fetcher knows it. Both are
-  keyword-only and default, so `Delivery(token, kind, last_modified)` and 2-tuple fetchers still
-  work. Code that unpacked or indexed a `Delivery` reads its fields by name.
+  refuses the version request and the copy served or reported came from the mirror, now or
+  earlier, `scan()`, `lease()`, `release()` and the bulk readers compare the mirror's
+  `label_release` with the id in OECD's annotation label. They log a warning when the mirror's id
+  is older, or when either id is not of the form `vYYYYMMDD` or `vYYYYMMDD-N`, and the warning
+  gives the time the mirror last saw OECD serve its copy. DAC1, DAC2A and DAC2B labels carry no
+  id, so they get no warning. A copy OECD delivered gets no warning, even when it is the file the
+  mirror holds.
+- **`label_release` names the bytes delivered.** A copy from the mirror takes the id the manifest
+  records for it, or the annotation's id when OECD's version request announced the mirror's token.
+  A copy from OECD takes the annotation's id only when the version request announced its token.
+- `Delivery` is a frozen dataclass and gains `source`, `"download"` or `"mirror"`,
+  `content_hash`, the `sha256:<hex>` digest of the bytes when the fetcher knows it, and `release`,
+  the readable release id of the bytes when the fetcher knows it. A fetch records `release` as the
+  record's release. All three are keyword-only and default, so
+  `Delivery(token, kind, last_modified)` and 2-tuple fetchers still work. Code that unpacked or
+  indexed a `Delivery` reads its fields by name.
 
 ## 1.16.0 (2026-10-29)
 
