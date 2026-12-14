@@ -2069,8 +2069,8 @@ def get_bulk_file_url(
             version is discovered automatically.
         bypass_annotation_cache: If ``True``, bypass the 7-day HTTP cache on
             the dataflow XML fetch and overwrite it with a fresh response.
-            Also re-reads the latest dataflow version instead of using the
-            cached one.
+            Also re-reads the latest dataflow version and skips the cached
+            one.
 
     Returns:
         str: The resolved, percent-encoded, allowlist-checked URL.
@@ -2135,8 +2135,8 @@ def get_bulk_file_url_with_version(
             version is discovered automatically.
         bypass_annotation_cache: If ``True``, bypass the 7-day HTTP cache on
             the dataflow XML fetch and overwrite it with a fresh response.
-            Also re-reads the latest dataflow version instead of using the
-            cached one.
+            Also re-reads the latest dataflow version and skips the cached
+            one.
             Used by `bulk_download_parquet`'s stale-annotation recovery,
             for the narrower case that recovery covers (a retired dataflow
             version, or a renamed/moved file -- not routine republishing,
