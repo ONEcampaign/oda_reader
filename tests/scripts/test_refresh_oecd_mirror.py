@@ -25,6 +25,7 @@ from oda_reader.download.download_tools import (
     BULK_DATASETS,
     BulkProbe,
     _encode_url_path,
+    _extract_dataflow_id_from_flow_url,
     _finalize_resolved_url,
 )
 from oda_reader.download.mirror import (
@@ -35,6 +36,7 @@ from oda_reader.download.mirror import (
     dump_manifest,
     parse_manifest,
 )
+from oda_reader.download.version_discovery import sdmx_rest_host
 from oda_reader.exceptions import BulkDownloadChallengeError
 from scripts.mirror import refresh_oecd_mirror as refresher
 
@@ -43,6 +45,22 @@ _T0 = datetime(2026, 11, 1, 12, 0, tzinfo=UTC)
 # When objects the test puts in the bucket directly were written.
 _LONG_AGO = _T0 - timedelta(days=30)
 _LEASE = ("put", refresher.LOCK_KEY)
+# A run's clock reads _T0 + 1h when it takes the lease and _T0 + 2h when it
+# starts the first dataset.
+_RUN_AT = _T0 + timedelta(hours=2)
+_WEBFS = "https://webfs-dcd.oecd.org/"
+# OECD releases as their actual content constraints name them. _CURRENT is
+# what fake OECD publishes unless a test says otherwise, more than
+# RELEASE_GRACE before the run; _FRESH was published two hours before it.
+_PREVIOUS = refresher._Release(
+    version="1.6", valid_from="2026-06-01T09:00:00Z", obs_count=90
+)
+_CURRENT = refresher._Release(
+    version="1.7", valid_from="2026-10-01T12:00:00Z", obs_count=100
+)
+_FRESH = refresher._Release(
+    version="1.8", valid_from="2026-11-01T12:00:00Z", obs_count=110
+)
 
 
 class _NoSuchKeyError(Exception):
@@ -185,9 +203,23 @@ class FakeS3:
     def manifest(self) -> MirrorManifest:
         return parse_manifest(self.objects[MANIFEST_KEY])
 
-    def write_manifest(self, files: dict[str, MirrorFile]) -> None:
+    def write_manifest(
+        self,
+        files: dict[str, MirrorFile],
+        records: dict[str, refresher._ReleaseRecord] | None = None,
+    ) -> None:
+        """Write a manifest, with release records only when *records* is given."""
         manifest = MirrorManifest(generated_at=_T0, attribution="x", files=files)
-        self.objects[MANIFEST_KEY] = dump_manifest(manifest).encode()
+        text = (
+            dump_manifest(manifest)
+            if records is None
+            else refresher._dump_manifest(manifest, records)
+        )
+        self.objects[MANIFEST_KEY] = text.encode()
+
+    def records(self) -> dict[str, refresher._ReleaseRecord]:
+        _manifest, records, _etag = refresher._read_manifest(self, bucket=_BUCKET)
+        return records
 
     def lease(self) -> refresher._Lease:
         return refresher._Lease.parse(self.objects[refresher.LOCK_KEY])
@@ -224,6 +256,24 @@ class FakeFile:
 class FakeOecd:
     files: dict[str, FakeFile]
     downloads: list[str]
+    # Every URL the refresher requested, on the SDMX API and the file server.
+    requests: list[str]
+    # Each dataflow's actual content constraint, by dataflow id.
+    releases: dict[str, refresher._Release]
+    # The status the SDMX API answers a constraint request with, by dataflow id.
+    constraint_status: dict[str, int]
+
+    def publish(self, dataset: str, release: refresher._Release) -> None:
+        self.releases[_dataflow(dataset)] = release
+
+    def webfs_requests(self) -> list[str]:
+        return [url for url in self.requests if url.startswith(_WEBFS)]
+
+
+def _dataflow(dataset: str) -> str:
+    dataflow_id = _extract_dataflow_id_from_flow_url(BULK_DATASETS[dataset][0])
+    assert dataflow_id is not None
+    return dataflow_id
 
 
 def _url(dataset: str) -> str:
@@ -246,16 +296,48 @@ def oecd(monkeypatch):
     }
     by_url = {f.url: f for f in files.values()}
     downloads: list[str] = []
+    requests: list[str] = []
+    releases = {_dataflow(name): _CURRENT for name in BULK_DATASETS}
+    constraint_status: dict[str, int] = {}
 
     def resolve(flow_url, label, latest_flow=None, *, bypass_annotation_cache=False):
         assert bypass_annotation_cache
         name = next(n for n, a in BULK_DATASETS.items() if a == (flow_url, label))
         return files[name].url, files[name].release
 
+    def get_response_text(url, headers, *, force_refresh=False):
+        """The SDMX API's answer to a content constraint request."""
+        assert force_refresh
+        assert headers == {"Accept": refresher._CONSTRAINT_ACCEPT}
+        requests.append(url)
+        constraint_id = url.split("/")[-2]
+        dataflow_id = constraint_id.removeprefix("CR_A_")
+        assert url == (
+            f"{sdmx_rest_host(dataflow_id)}contentconstraint/OECD.DCD.FSD/"
+            f"{constraint_id}/latest"
+        )
+        status = constraint_status.get(dataflow_id, 200)
+        if status != 200:
+            return status, "<error/>", False
+        release = releases[dataflow_id]
+        constraint = {
+            "id": constraint_id,
+            "version": release.version,
+            "type": "Actual",
+            "validFrom": release.valid_from,
+            "annotations": [
+                {"title": "A", "type": "ReleaseVersion"},
+                {"id": "obs_count", "title": str(release.obs_count)},
+            ],
+        }
+        body = {"data": {"contentConstraints": [constraint]}}
+        return 200, json.dumps(body), False
+
     def stream(url, headers, path, **kwargs):
         assert not kwargs, "the refresher must use the OECD validator"
         f = by_url[url]
         downloads.append(url)
+        requests.append(url)
         if f.challenge:
             raise BulkDownloadChallengeError(
                 status_code=403, url=url, body="", cf_ray="abc"
@@ -267,19 +349,27 @@ def oecd(monkeypatch):
 
     def probe(url):
         f = by_url[url]
+        requests.append(url)
         if f.probe_refused:
             return BulkProbe(None, refused=True)
         if f.probe is None:
             return BulkProbe(None)
         return BulkProbe((f.probe, "etag"), last_modified=f.last_modified)
 
+    monkeypatch.setattr(refresher, "get_response_text", get_response_text)
     monkeypatch.setattr(refresher, "_resolve_bulk_file", resolve)
     monkeypatch.setattr(refresher, "_probe_bulk_file", probe)
     monkeypatch.setattr(refresher, "_stream_to_file", stream)
     ticks = iter(_T0 + timedelta(hours=i) for i in range(1, 1000))
     monkeypatch.setattr(refresher, "_now", lambda: next(ticks))
 
-    return FakeOecd(files=files, downloads=downloads)
+    return FakeOecd(
+        files=files,
+        downloads=downloads,
+        requests=requests,
+        releases=releases,
+        constraint_status=constraint_status,
+    )
 
 
 def _zip(content: bytes) -> bytes:
@@ -315,9 +405,20 @@ def _prune(s3, *datasets, dry_run=False):
     )
 
 
-def _published_lines(capsys) -> list[dict]:
+def _current_lines(capsys) -> list[dict]:
     lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
-    return [line for line in lines if line["event"] == refresher.PUBLISHED_EVENT]
+    return [line for line in lines if line["event"] == refresher.CURRENT_EVENT]
+
+
+def _record(
+    release, *, first_seen=_T0, confirmed_at=_T0, downloaded=None
+) -> refresher._ReleaseRecord:
+    return refresher._ReleaseRecord(
+        release=release,
+        first_seen=first_seen,
+        confirmed_at=confirmed_at,
+        downloaded=downloaded,
+    )
 
 
 def test_new_file_is_uploaded_then_listed_under_its_oecd_url(oecd):
@@ -391,7 +492,11 @@ def test_unchanged_token_stamps_checked_at_label_release_and_last_modified(
         last_modified=kept,
     )
     assert s3.ops == [_LEASE, ("put", MANIFEST_KEY), _LEASE]
-    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    warnings = [
+        r
+        for r in caplog.records
+        if r.levelno == logging.WARNING and "Last-Modified" in r.getMessage()
+    ]
     assert len(warnings) == warns
 
 
@@ -568,6 +673,8 @@ def test_overlapping_runs_after_a_lease_takeover_keep_every_published_object(oec
     results = []
 
     def run_b():
+        # A new release, so run B asks OECD's file server again.
+        oecd.publish("crs", _FRESH)
         oecd.files["crs"].probe = '"crs-1b"'
         oecd.files["crs"].body = _zip(b"crs v1")
         results.append(_run(s3, "crs"))
@@ -636,40 +743,51 @@ def test_dry_run_writes_and_downloads_nothing(oecd):
 
 
 @pytest.mark.parametrize(
-    ("outcome", "published"),
-    [("complete", True), ("dataset failed", False), ("dry run", False)],
+    "outcome", ["complete", "dataset failed", "waiting", "dry run", "prune"]
 )
-def test_published_line_marks_only_a_complete_publish(oecd, capsys, outcome, published):
+def test_current_line_marks_only_a_publish_with_every_dataset_current(
+    oecd, capsys, outcome
+):
+    s3 = FakeS3()
     if outcome == "dataset failed":
         oecd.files["dac2a"].challenge = True
-    s3 = FakeS3()
+    if outcome == "waiting":
+        # OECD published dac2a two hours ago and still serves the old file.
+        oecd.publish("dac2a", _FRESH)
+        old = _entry("dac2a", _zip(b"dac2a"), token='"dac2a-1"')
+        s3.write_manifest({oecd.files["dac2a"].url: old})
+        s3.objects[old.object] = _zip(b"dac2a")
 
-    _run(s3, "dac1", "dac2a", dry_run=outcome == "dry run")
+    if outcome == "prune":
+        s3.write_manifest({})
+        _prune(s3, "dac1", "dac2a")
+    else:
+        _run(s3, "dac1", "dac2a", dry_run=outcome == "dry run")
 
-    lines = _published_lines(capsys)
-    if not published:
+    lines = _current_lines(capsys)
+    if outcome != "complete":
         assert lines == []
         return
     assert lines == [
         {
             "severity": "INFO",
             "message": lines[0]["message"],
-            "event": "oda_mirror_manifest_published",
+            "event": "oda_mirror_current",
             "generated_at": s3.manifest().generated_at.isoformat(),
             "datasets": ["dac1", "dac2a"],
-            "entries": 2,
+            "releases": {"dac1": _CURRENT.dump(), "dac2a": _CURRENT.dump()},
         }
     ]
 
 
-def test_conflicted_publish_prints_no_published_line(oecd, capsys):
+def test_conflicted_publish_prints_no_current_line(oecd, capsys):
     s3 = FakeS3()
     s3.on_upload = lambda: s3.write_manifest({})
 
     with pytest.raises(refresher.RefreshConflictError):
         _run(s3, "dac1")
 
-    assert _published_lines(capsys) == []
+    assert _current_lines(capsys) == []
 
 
 def test_main_turns_mirror_off_and_exits_non_zero_on_failure(oecd, monkeypatch):
@@ -707,21 +825,28 @@ def test_entry_waits_for_its_object_in_the_bucket(oecd):
 
 
 @pytest.mark.parametrize(
-    ("probe", "stored"),
+    ("probe", "stored", "confirmed"),
     [
-        ('"dac1-1"', None),
-        ('"dac1-1"', _zip(b"dac1")[:-1]),
+        ('"dac1-1"', None, False),
+        ('"dac1-1"', _zip(b"dac1")[:-1], False),
         # OECD serves the same bytes under a new token.
-        ('"dac1-2"', None),
+        ('"dac1-2"', None, False),
+        # The entry is confirmed for OECD's current release.
+        ('"dac1-1"', None, True),
     ],
-    ids=["unchanged token, missing", "unchanged token, short", "new token, missing"],
+    ids=[
+        "unchanged token, missing",
+        "unchanged token, short",
+        "new token, missing",
+        "confirmed, missing",
+    ],
 )
-def test_object_the_bucket_lost_is_uploaded_again(oecd, probe, stored):
+def test_object_the_bucket_lost_is_uploaded_again(oecd, probe, stored, confirmed):
     oecd.files["dac1"].probe = probe
     s3 = FakeS3()
     url = oecd.files["dac1"].url
     old = _entry("dac1", _zip(b"dac1"), token='"dac1-1"')
-    s3.write_manifest({url: old})
+    s3.write_manifest({url: old}, {url: _record(_CURRENT)} if confirmed else None)
     if stored is not None:
         s3.objects[old.object] = stored
 
@@ -824,3 +949,194 @@ def test_lost_lease_refuses_publish_and_leaves_the_newer_lease(oecd):
     lease = s3.lease()
     assert lease.owner == "newer"
     assert not lease.released
+
+
+# ---------------------------------------------------------------------------
+# Releases
+# ---------------------------------------------------------------------------
+
+
+def _seed_confirmed(s3, oecd, dataset, release) -> tuple[str, MirrorFile]:
+    """A bucket whose *dataset* entry is confirmed for *release*."""
+    url = oecd.files[dataset].url
+    body = _zip(dataset.encode())
+    entry = _entry(dataset, body, token=f'"{dataset}-1"')
+    s3.write_manifest({url: entry}, {url: _record(release, downloaded=release)})
+    s3.objects[entry.object] = body
+    return url, entry
+
+
+def test_confirmed_release_is_current_without_asking_the_file_server(oecd, capsys):
+    s3 = FakeS3()
+    url, entry = _seed_confirmed(s3, oecd, "crs", _CURRENT)
+    record = s3.records()[url]
+
+    assert _run(s3, "crs") == []
+
+    assert oecd.webfs_requests() == []
+    assert len(oecd.requests) == 1
+    assert s3.manifest().files[url] == dataclasses.replace(entry, checked_at=_RUN_AT)
+    assert s3.records() == {url: record}
+    lines = _current_lines(capsys)
+    assert [line["releases"] for line in lines] == [{"crs": _CURRENT.dump()}]
+
+
+def test_new_release_with_a_new_file_is_downloaded_and_confirmed(oecd, capsys):
+    s3 = FakeS3()
+    url, _old = _seed_confirmed(s3, oecd, "dac1", _PREVIOUS)
+    oecd.files["dac1"].probe = '"dac1-2"'
+    oecd.files["dac1"].body = _zip(b"dac1 v2")
+
+    assert _run(s3, "dac1") == []
+
+    assert oecd.downloads == [url]
+    entry = s3.manifest().files[url]
+    assert (entry.token, entry.checked_at) == ('"dac1-2"', _RUN_AT)
+    assert s3.records() == {
+        url: _record(
+            _CURRENT, first_seen=_RUN_AT, confirmed_at=_RUN_AT, downloaded=_CURRENT
+        )
+    }
+    assert len(_current_lines(capsys)) == 1
+
+
+@pytest.mark.parametrize("refused", ["version request", "download"])
+def test_new_release_the_file_server_refuses_fails_naming_the_release(
+    oecd, monkeypatch, capsys, caplog, refused
+):
+    monkeypatch.setenv(MIRROR_ENV_VAR, "https://bulk.example.org/oecd/")
+    monkeypatch.setenv("R2_BUCKET", _BUCKET)
+    s3 = FakeS3()
+    monkeypatch.setattr(refresher, "_client_from_env", lambda: s3)
+    url, old = _seed_confirmed(s3, oecd, "crs", _PREVIOUS)
+    record = s3.records()[url]
+    if refused == "version request":
+        oecd.files["crs"].probe_refused = True
+    else:
+        oecd.files["crs"].probe = '"crs-2"'
+        oecd.files["crs"].challenge = True
+
+    assert refresher.main(["--dataset", "crs", "--dataset", "dac1"]) == 1
+
+    assert s3.manifest().files[url] == old
+    assert s3.records()[url] == record
+    assert oecd.files["dac1"].url in s3.manifest().files
+    assert _current_lines(capsys) == []
+    # The message names the release and the laptop refresh.
+    for fact in (_CURRENT.valid_from, f"refused the {refused}", "run-refresh.sh"):
+        assert fact in caplog.text
+
+
+def test_new_release_with_an_unchanged_file_waits_then_is_confirmed(
+    oecd, monkeypatch, capsys, caplog
+):
+    s3 = FakeS3()
+    url, old = _seed_confirmed(s3, oecd, "multisystem", _PREVIOUS)
+    oecd.publish("multisystem", _FRESH)
+    waiting = _record(
+        _FRESH, first_seen=_RUN_AT, confirmed_at=None, downloaded=_PREVIOUS
+    )
+
+    assert _run(s3, "multisystem") == []
+
+    assert s3.manifest().files[url] == old
+    assert s3.records() == {url: waiting}
+
+    # The last run within the grace still waits and keeps the first reading.
+    last_wait = _RUN_AT + refresher.RELEASE_GRACE - timedelta(seconds=1)
+    monkeypatch.setattr(refresher, "_now", lambda: last_wait)
+    assert _run(s3, "multisystem") == []
+
+    assert s3.manifest().files[url] == old
+    assert s3.records() == {url: waiting}
+    assert _current_lines(capsys) == []
+
+    caplog.clear()
+    confirmed_at = _RUN_AT + refresher.RELEASE_GRACE
+    monkeypatch.setattr(refresher, "_now", lambda: confirmed_at)
+    assert _run(s3, "multisystem") == []
+
+    assert oecd.downloads == []
+    assert s3.manifest().files[url] == dataclasses.replace(
+        old, label_release="v20261006", checked_at=confirmed_at
+    )
+    assert s3.records() == {
+        url: dataclasses.replace(waiting, confirmed_at=confirmed_at)
+    }
+    assert len(_current_lines(capsys)) == 1
+    assert [r.levelno for r in caplog.records if r.name == refresher.logger.name].count(
+        logging.WARNING
+    ) == 1
+
+
+def _cached(answer):
+    return lambda *args, **kwargs: (*answer(*args, **kwargs)[:2], True)
+
+
+@pytest.mark.parametrize("fault", ["server error", "stale cache", "no constraint"])
+def test_failed_release_read_fails_the_dataset_before_the_file_server(
+    oecd, monkeypatch, capsys, fault
+):
+    s3 = FakeS3()
+    url, old = _seed_confirmed(s3, oecd, "dac2b", _PREVIOUS)
+    answer = refresher.get_response_text
+    if fault == "server error":
+        oecd.constraint_status[_dataflow("dac2b")] = 500
+    elif fault == "stale cache":
+        monkeypatch.setattr(refresher, "get_response_text", _cached(answer))
+    else:
+        empty = '{"data": {"contentConstraints": []}}'
+        monkeypatch.setattr(
+            refresher, "get_response_text", lambda *a, **k: (200, empty, False)
+        )
+
+    assert _run(s3, "dac2b") == ["dac2b"]
+
+    assert s3.manifest().files[url] == old
+    assert oecd.webfs_requests() == []
+    assert _current_lines(capsys) == []
+
+
+@pytest.mark.parametrize(
+    ("release", "confirmed"),
+    [(_CURRENT, True), (_FRESH, False)],
+    ids=["published weeks ago", "published today"],
+)
+def test_entry_without_a_release_record_asks_the_file_server_and_records_it(
+    oecd, capsys, release, confirmed
+):
+    s3 = FakeS3()
+    url = oecd.files["dac1"].url
+    old = _entry("dac1", _zip(b"dac1"), token='"dac1-1"')
+    s3.write_manifest({url: old})
+    s3.objects[old.object] = _zip(b"dac1")
+    oecd.publish("dac1", release)
+
+    assert _run(s3, "dac1") == []
+
+    assert oecd.webfs_requests() == [url]
+    assert oecd.downloads == []
+    assert s3.records() == {
+        url: _record(
+            release,
+            first_seen=datetime.fromisoformat(release.valid_from),
+            confirmed_at=_RUN_AT if confirmed else None,
+        )
+    }
+    assert s3.manifest().files[url].checked_at == (
+        _RUN_AT if confirmed else old.checked_at
+    )
+    assert len(_current_lines(capsys)) == int(confirmed)
+
+
+def test_manifest_with_release_records_parses_with_the_shipped_reader(oecd):
+    s3 = FakeS3()
+
+    _run(s3, "crs", "dac1")
+
+    text = s3.objects[MANIFEST_KEY]
+    raw = json.loads(text)["files"]
+    assert len(raw) == 2
+    assert all({"release", "downloaded_release"} <= set(e) for e in raw.values())
+    manifest = parse_manifest(text)
+    assert parse_manifest(dump_manifest(manifest)) == manifest

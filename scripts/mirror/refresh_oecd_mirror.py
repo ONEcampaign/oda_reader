@@ -1,15 +1,36 @@
 """Refresh the R2 mirror of OECD bulk files behind bulk.developmentfinance.org.
 
-For each dataset in ``BULK_DATASETS`` the script resolves OECD's bulk-file
-URL and probes its version token. When the token matches the manifest entry
-and the bucket holds the entry's object at its recorded size, it stamps the
-entry's ``checked_at`` and ``label_release``, and fills its ``last_modified``
-from the probe when the entry lacks one. Otherwise it downloads the file
-from OECD, checks that it is a whole zip or parquet file, uploads it to
-``oecd/<dataset>/<sha256><ext>``, and replaces the entry. When the bucket
-already holds that object it is copied onto itself in place of the upload, so
-its write time is new and a prune keeps it. It writes the manifest last. A refresh deletes nothing,
-so a replaced object stays in the bucket until a prune removes it.
+For each dataset in ``BULK_DATASETS`` the script first reads OECD's current
+release of the dataset from the SDMX API: the dataflow's "actual" content
+constraint, identified by its version, ``validFrom`` and observation count.
+OECD changes that constraint when it publishes the dataset, about three times
+a year.
+
+When the manifest records that the mirror's copy was confirmed for that
+release, and the bucket holds the entry's object at its recorded size, the
+dataset is current: the script stamps the entry's ``checked_at`` and sends no
+request to OECD's file server.
+
+Otherwise it resolves OECD's bulk-file URL and probes its version token. A
+new token, or an object missing from the bucket, means a download: the script
+checks that the file is a whole zip or parquet file, uploads it to
+``oecd/<dataset>/<sha256><ext>``, replaces the entry, and confirms the entry
+for the release. When the bucket already holds that object it is copied onto
+itself in place of the upload, so its write time is new and a prune keeps it.
+An unchanged token means OECD's file server may not have regenerated the file
+yet. The dataset stays unconfirmed, and later runs probe again, until
+`RELEASE_GRACE` after the refresher first read the release; an unchanged token
+after that is confirmed with a warning. It writes the manifest last. A refresh
+deletes nothing, so a replaced object stays in the bucket until a prune
+removes it.
+
+The manifest records the release on each entry in two fields that
+``oda_reader.download.mirror.parse_manifest`` ignores. ``release`` holds the
+latest release the refresher read for the entry: ``version``, ``valid_from``
+and ``obs_count`` from the constraint, ``first_seen``, and ``confirmed_at``,
+the time the mirror confirmed its copy for that release, or null while it has
+not. ``downloaded_release`` holds the release current when the entry's file
+was downloaded, or null when the file predates the release record.
 
 ``--prune`` runs a prune in place of a refresh. It deletes each dataset's
 objects that the live manifest does not name and that were written more than
@@ -26,12 +47,13 @@ is published only if it still has the ETag read at the start of the run and
 the lease is still the run's own; otherwise the run exits 1 without
 publishing.
 
-A dataset OECD challenges, or that fails for any other reason, keeps its
-entry unchanged, ``checked_at`` included. The script refreshes the other
+A dataset that fails keeps its entry unchanged, ``checked_at`` included: the
+SDMX API refused the release read, OECD's file server refused the probe or
+the download, or anything else went wrong. The script refreshes the other
 datasets, writes the manifest, and exits 1. A run that publishes the manifest
-with every dataset refreshed prints one JSON line to standard output whose
-``event`` is ``oda_mirror_manifest_published``. The Cloud Run alert
-``oda-mirror-refresh Job not succeeding`` counts these lines.
+with every dataset current prints one JSON line to standard output whose
+``event`` is ``oda_mirror_current``. The Cloud Run alert
+``oda-mirror-refresh mirror not confirmed current`` counts these lines.
 
 The current manifest is read through the S3 API, so a run works while the
 Worker serving the public URL is down.
@@ -67,9 +89,12 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from oda_reader._http_primitives import get_response_text
 from oda_reader.download.download_tools import (
     BULK_DATASETS,
+    _extract_dataflow_id_from_flow_url,
     _probe_bulk_file,
+    _refused,
     _resolve_bulk_file,
     _stream_to_file,
 )
@@ -79,12 +104,14 @@ from oda_reader.download.mirror import (
     OBJECT_PREFIX,
     MirrorFile,
     MirrorManifest,
+    MirrorManifestError,
     TokenKind,
     dump_manifest,
     file_sha256,
     parse_manifest,
 )
-from oda_reader.exceptions import validate_payload_or_raise
+from oda_reader.download.version_discovery import AGENCY_ID, sdmx_rest_host
+from oda_reader.exceptions import BulkDownloadHTTPError, validate_payload_or_raise
 
 logger = logging.getLogger("refresh_oecd_mirror")
 
@@ -102,9 +129,19 @@ LOCK_TTL = timedelta(minutes=90)
 # An object written this recently may belong to a run still in progress, or
 # be named by a manifest a reader fetched before the current one.
 PRUNE_MIN_AGE = timedelta(days=7)
-# The `event` of the JSON line a complete publish prints. The log-based metric
-# in mirror/cloudrun/deploy.sh matches on it.
-PUBLISHED_EVENT = "oda_mirror_manifest_published"
+# The `event` of the JSON line a run prints when it publishes the manifest with
+# every dataset current. The log-based metric in mirror/cloudrun/deploy.sh
+# matches on it.
+CURRENT_EVENT = "oda_mirror_current"
+# How long after the refresher first reads a release it keeps waiting for
+# OECD's file server to serve a new file. Bulk files appear within hours of
+# the API release, before or after it.
+RELEASE_GRACE = timedelta(days=3)
+# The REST resource that returns a dataflow's content constraints as SDMX-JSON,
+# and the id prefix of the "actual" constraint OECD keeps for each dataflow.
+_CONSTRAINT_ACCEPT = "application/vnd.sdmx.structure+json;version=1.0"
+_ACTUAL_CONSTRAINT_PREFIX = "CR_A_"
+_TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
 _OBJECT_CACHE_CONTROL = "public, max-age=31536000, immutable"
 _MANIFEST_CACHE_CONTROL = "public, max-age=300"
@@ -176,6 +213,139 @@ class _Held:
     etag: str
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class _Release:
+    """One OECD release of a dataset, as its actual content constraint names it.
+
+    Attributes:
+        version: The constraint's version, e.g. ``"1.8"``.
+        valid_from: The constraint's ``validFrom``, as OECD sent it.
+        obs_count: The observation count in the constraint's ``obs_count``
+            annotation, or None when it carries none.
+    """
+
+    version: str
+    valid_from: str
+    obs_count: int | None
+
+    def __str__(self) -> str:
+        return f"{self.version} (validFrom {self.valid_from})"
+
+    def dump(self) -> dict[str, object]:
+        return {
+            "version": self.version,
+            "valid_from": self.valid_from,
+            "obs_count": self.obs_count,
+        }
+
+    @classmethod
+    def parse(cls, raw: object) -> typing.Self:
+        """Read a release `dump` wrote.
+
+        Raises:
+            ValueError: If *raw* lacks a field or holds one of another type.
+        """
+        if not isinstance(raw, dict):
+            raise ValueError(f"expected an object, got {raw!r}")
+        version, valid_from = raw.get("version"), raw.get("valid_from")
+        obs_count = raw.get("obs_count")
+        if (
+            not isinstance(version, str)
+            or not isinstance(valid_from, str)
+            or isinstance(obs_count, bool)
+            or not isinstance(obs_count, int | None)
+        ):
+            raise ValueError(f"invalid release {raw!r}")
+        return cls(version=version, valid_from=valid_from, obs_count=obs_count)
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _ReleaseRecord:
+    """What the manifest records about OECD's release for one entry.
+
+    Attributes:
+        release: The latest release the refresher read for the entry's dataset.
+        first_seen: When the refresher first read *release*.
+        confirmed_at: When the mirror confirmed its copy for *release*, by a
+            download or by an unchanged file after `RELEASE_GRACE`, or None
+            while it has not.
+        downloaded: The release current when the entry's file was downloaded,
+            or None when the download predates the record.
+    """
+
+    release: _Release
+    first_seen: datetime
+    confirmed_at: datetime | None
+    downloaded: _Release | None
+
+    def confirms(self, release: _Release) -> bool:
+        """Whether the mirror's copy is confirmed for *release*."""
+        return self.confirmed_at is not None and self.release == release
+
+    def dump(self) -> dict[str, object]:
+        """The entry fields that hold the record."""
+        return {
+            "release": {
+                **self.release.dump(),
+                "first_seen": _format_timestamp(self.first_seen),
+                "confirmed_at": (
+                    None
+                    if self.confirmed_at is None
+                    else _format_timestamp(self.confirmed_at)
+                ),
+            },
+            "downloaded_release": (
+                None if self.downloaded is None else self.downloaded.dump()
+            ),
+        }
+
+    @classmethod
+    def parse(cls, raw: dict[str, typing.Any], *, url: str) -> typing.Self | None:
+        """Read the record from the manifest entry *raw*, or None when it has none.
+
+        Raises:
+            MirrorManifestError: If the record is malformed.
+        """
+        if "release" not in raw:
+            return None
+        try:
+            release = raw["release"]
+            if not isinstance(release, dict):
+                raise ValueError(f"expected an object, got {release!r}")
+            confirmed_at = release["confirmed_at"]
+            downloaded = raw.get("downloaded_release")
+            return cls(
+                release=_Release.parse(release),
+                first_seen=_parse_timestamp(release["first_seen"]),
+                confirmed_at=(
+                    None if confirmed_at is None else _parse_timestamp(confirmed_at)
+                ),
+                downloaded=None if downloaded is None else _Release.parse(downloaded),
+            )
+        except (KeyError, TypeError, ValueError) as e:
+            raise MirrorManifestError(
+                f"Manifest entry {url!r} has an invalid release record: {e!r}"
+            ) from e
+
+
+def _format_timestamp(value: datetime) -> str:
+    return value.astimezone(UTC).strftime(_TIMESTAMP_FORMAT)
+
+
+def _parse_timestamp(raw: object) -> datetime:
+    """An aware UTC time from ISO 8601 text with an offset.
+
+    Raises:
+        ValueError: If *raw* is not such text.
+    """
+    if not isinstance(raw, str):
+        raise ValueError(f"expected a timestamp, got {raw!r}")
+    value = datetime.fromisoformat(raw)
+    if value.tzinfo is None:
+        raise ValueError(f"timestamp {raw!r} has no offset")
+    return value.astimezone(UTC)
+
+
 def _now() -> datetime:
     return datetime.now(UTC)
 
@@ -229,20 +399,29 @@ def _refresh(
 ) -> list[str]:
     """`refresh_mirror` under *held*, or a dry run when *held* is None."""
     dry_run = held is None
-    current, manifest_etag = _read_manifest(client, bucket=bucket)
+    current, records, manifest_etag = _read_manifest(client, bucket=bucket)
     files = dict(current.files) if current is not None else {}
     failed: list[str] = []
+    confirmed: dict[str, _Release] = {}
 
     for dataset in datasets:
         try:
-            _refresh_dataset(
-                client, bucket=bucket, dataset=dataset, files=files, dry_run=dry_run
+            release = _refresh_dataset(
+                client,
+                bucket=bucket,
+                dataset=dataset,
+                files=files,
+                records=records,
+                dry_run=dry_run,
             )
         except Exception:
             # One dataset's failure does not stop the others. The run still
             # exits non-zero.
             logger.exception(f"{dataset}: refresh failed; its entry is unchanged.")
             failed.append(dataset)
+            continue
+        if release is not None:
+            confirmed[dataset] = release
 
     if held is None:
         logger.info("Dry run: wrote nothing.")
@@ -267,7 +446,7 @@ def _refresh(
         client.put_object(
             Bucket=bucket,
             Key=MANIFEST_KEY,
-            Body=dump_manifest(manifest).encode(),
+            Body=_dump_manifest(manifest, records).encode(),
             ContentType="application/json",
             CacheControl=_MANIFEST_CACHE_CONTROL,
             **condition,
@@ -280,24 +459,34 @@ def _refresh(
             "nothing. Run the refresher again."
         ) from e
     logger.info(f"Wrote {MANIFEST_KEY} with {len(files)} entries.")
-    if not failed:
-        _log_published(manifest, datasets=datasets)
+    if failed:
+        return failed
+    waiting = [dataset for dataset in datasets if dataset not in confirmed]
+    if waiting:
+        logger.info(
+            f"Not current yet, waiting for OECD's new files: {', '.join(waiting)}."
+        )
+    else:
+        _log_current(manifest, releases=confirmed)
     return failed
 
 
-def _log_published(manifest: MirrorManifest, *, datasets: typing.Sequence[str]) -> None:
-    """Print the JSON line that records a publish with every dataset refreshed.
+def _log_current(manifest: MirrorManifest, *, releases: dict[str, _Release]) -> None:
+    """Print the JSON line that records a publish with every dataset current.
 
     Cloud Run parses a JSON line on standard output into ``jsonPayload``, which
-    the log-based metric behind the "not succeeding" alert filters on.
+    the log-based metric behind the "not confirmed current" alert filters on.
     """
     line = {
         "severity": "INFO",
-        "message": f"Published {MANIFEST_KEY} with every dataset refreshed.",
-        "event": PUBLISHED_EVENT,
+        "message": (
+            f"Published {MANIFEST_KEY}; the mirror holds OECD's current release "
+            "of every dataset."
+        ),
+        "event": CURRENT_EVENT,
         "generated_at": manifest.generated_at.isoformat(),
-        "datasets": list(datasets),
-        "entries": len(manifest.files),
+        "datasets": list(releases),
+        "releases": {dataset: r.dump() for dataset, r in releases.items()},
     }
     print(json.dumps(line), flush=True)
 
@@ -308,45 +497,72 @@ def _refresh_dataset(
     bucket: str,
     dataset: str,
     files: dict[str, MirrorFile],
+    records: dict[str, _ReleaseRecord],
     dry_run: bool,
-) -> None:
-    """Bring *dataset*'s entry in *files* up to date with OECD, in place.
+) -> _Release | None:
+    """Bring *dataset*'s entry in *files* and *records* up to date with OECD, in place.
+
+    Returns:
+        OECD's current release of *dataset* when the mirror's copy is
+        confirmed for it, or None while the mirror waits for OECD's file
+        server to serve the release's file, and on a dry run that would
+        download.
 
     Raises:
-        RefreshError: If OECD refuses the version request or answers it
-            without a version token, or the bucket does not hold the entry's object at the downloaded size.
+        RefreshError: If the SDMX API does not return the dataset's release,
+            OECD's file server refuses the version request or the download or
+            answers without a version token, or the bucket does not hold the
+            entry's object at the downloaded size.
         BulkPayloadCorruptError: If the download is not a whole zip or
             parquet file.
     """
     flow_url, label = BULK_DATASETS[dataset]
+    release = _read_release(flow_url)
     url, label_release = _resolve_bulk_file(
         flow_url, label, bypass_annotation_cache=True
     )
+    now = _now()
     current = files.get(url)
+    record = records.get(url) if current is not None else None
 
+    if current is not None and record is not None and record.confirms(release):
+        stored = _stored_size(client, bucket=bucket, key=current.object)
+        if stored == current.size:
+            files[url] = dataclasses.replace(current, checked_at=now)
+            logger.info(
+                f"{dataset}: confirmed for OECD's release {release}; stamped "
+                "checked_at without asking OECD's file server."
+            )
+            return release
+        logger.warning(
+            f"{dataset}: confirmed for OECD's release {release}, but {bucket} "
+            f"holds {current.object} at {stored} bytes, not {current.size}; "
+            "asking OECD's file server."
+        )
+
+    first_seen = _first_seen(release, record=record, entry=current, now=now)
     probe = _probe_bulk_file(url)
     probed = probe.token
     if probe.refused:
-        raise RefreshError(
-            f"OECD's file server refused the version request for {url} "
-            "(a Cloudflare challenge, a 403 or a 429)."
-        )
+        raise RefreshError(_refusal(dataset, release, "version request", url))
     if probed is None:
         raise RefreshError(f"OECD sent no version token for {url}.")
 
     if current is not None and current.token == probed:
         stored = _stored_size(client, bucket=bucket, key=current.object)
         if stored == current.size:
-            files[url] = dataclasses.replace(
-                current,
+            return _unchanged_file(
+                dataset,
+                url=url,
+                entry=current,
+                files=files,
+                records=records,
+                release=release,
+                first_seen=first_seen,
                 label_release=label_release,
-                checked_at=_now(),
-                last_modified=_backfilled_last_modified(
-                    dataset, current, probe.last_modified
-                ),
+                last_modified=probe.last_modified,
+                now=now,
             )
-            logger.info(f"{dataset}: unchanged at {probed}; stamped checked_at.")
-            return
         logger.warning(
             f"{dataset}: unchanged at {probed}, but {bucket} holds "
             f"{current.object} at {stored} bytes, not {current.size}; "
@@ -356,13 +572,17 @@ def _refresh_dataset(
     if dry_run:
         held = current.token if current is not None else "nothing"
         logger.info(f"{dataset}: would download {url} ({probed}; mirror holds {held}).")
-        return
+        return None
 
-    started = _now()
     extension = _extension(url)
     with tempfile.TemporaryDirectory(prefix="oda-mirror-") as tmp:
         path = Path(tmp) / f"download{extension}"
-        delivery = _stream_to_file(url, _DOWNLOAD_HEADERS, path)
+        try:
+            delivery = _stream_to_file(url, _DOWNLOAD_HEADERS, path)
+        except BulkDownloadHTTPError as e:
+            if not _refused(e):
+                raise
+            raise RefreshError(_refusal(dataset, release, "download", url)) from e
         if delivery is None or delivery.version is None:
             raise RefreshError(
                 f"OECD served {url} with neither ETag nor Last-Modified."
@@ -400,6 +620,7 @@ def _refresh_dataset(
     dataset_prefix = f"{OBJECT_PREFIX}{dataset}/"
     for old_url in [u for u, e in files.items() if e.object.startswith(dataset_prefix)]:
         del files[old_url]
+        records.pop(old_url, None)
 
     files[url] = MirrorFile(
         token=token,
@@ -410,10 +631,170 @@ def _refresh_dataset(
         object=key,
         size=size,
         sha256=sha256,
-        checked_at=started,
+        checked_at=now,
         last_modified=delivery.last_modified,
     )
-    logger.info(f"{dataset}: mirror now holds {token} for {url}.")
+    records[url] = _ReleaseRecord(
+        release=release, first_seen=first_seen, confirmed_at=now, downloaded=release
+    )
+    logger.info(
+        f"{dataset}: mirror now holds {token} for {url}, confirmed for OECD's "
+        f"release {release}."
+    )
+    return release
+
+
+def _unchanged_file(
+    dataset: str,
+    *,
+    url: str,
+    entry: MirrorFile,
+    files: dict[str, MirrorFile],
+    records: dict[str, _ReleaseRecord],
+    release: _Release,
+    first_seen: datetime,
+    label_release: str | None,
+    last_modified: str | None,
+    now: datetime,
+) -> _Release | None:
+    """Record that OECD's file server still serves *entry*'s file for *release*.
+
+    Within `RELEASE_GRACE` of *first_seen* the file may not be regenerated
+    yet, so the entry keeps its ``checked_at`` and stays unconfirmed. After
+    it, the file is taken as the release's, with a warning.
+
+    Returns:
+        *release* when the entry is confirmed for it, else None.
+    """
+    previous = records.get(url)
+    downloaded = previous.downloaded if previous is not None else None
+    if now - first_seen < RELEASE_GRACE:
+        records[url] = _ReleaseRecord(
+            release=release,
+            first_seen=first_seen,
+            confirmed_at=None,
+            downloaded=downloaded,
+        )
+        logger.info(
+            f"{dataset}: OECD published release {release}, and its file server "
+            f"still serves {entry.token}. Not current; the refresher asks again "
+            f"on each run until {_format_timestamp(first_seen + RELEASE_GRACE)}."
+        )
+        return None
+
+    logger.warning(
+        f"{dataset}: OECD's file server still serves {entry.token} "
+        f"{RELEASE_GRACE.days} days or more after the refresher first read "
+        f"release {release}, at {_format_timestamp(first_seen)}; confirming "
+        "the mirror's copy for that release."
+    )
+    files[url] = dataclasses.replace(
+        entry,
+        label_release=label_release,
+        checked_at=now,
+        last_modified=_backfilled_last_modified(dataset, entry, last_modified),
+    )
+    records[url] = _ReleaseRecord(
+        release=release, first_seen=first_seen, confirmed_at=now, downloaded=downloaded
+    )
+    return release
+
+
+def _first_seen(
+    release: _Release,
+    *,
+    record: _ReleaseRecord | None,
+    entry: MirrorFile | None,
+    now: datetime,
+) -> datetime:
+    """When the refresher first read *release* for the dataset's entry.
+
+    An entry written before the refresher read releases has no record. The
+    refresher then compared the file's version token every day, so for such
+    an entry the release counts as seen from its ``validFrom``. A release
+    published more than `RELEASE_GRACE` ago whose file is unchanged is then
+    confirmed on the first run.
+    """
+    if record is not None and record.release == release:
+        return record.first_seen
+    if entry is not None and record is None:
+        try:
+            return min(now, _parse_timestamp(release.valid_from))
+        except ValueError:
+            return now
+    return now
+
+
+def _refusal(dataset: str, release: _Release, request: str, url: str) -> str:
+    """The message for a refused *request* while the mirror lacks *release*."""
+    return (
+        f"OECD published {dataset} release {release}, which the mirror has not "
+        f"confirmed, and OECD's file server refused the {request} for {url} "
+        "(a Cloudflare challenge, a 403 or a 429). Refresh the mirror from a "
+        "laptop with mirror/refresher/run-refresh.sh."
+    )
+
+
+def _read_release(flow_url: str) -> _Release:
+    """OECD's current release of the dataflow at *flow_url*.
+
+    Reads the dataflow's actual content constraint, ``CR_A_<dataflow id>``,
+    from the SDMX REST host that serves the dataflow, past the HTTP cache.
+    The request goes through ``oda_reader``'s rate limiter.
+
+    Raises:
+        RefreshError: If the API answers with an error or only a cached
+            response is available, or the answer holds no actual constraint
+            with a version and ``validFrom``.
+    """
+    dataflow_id = _extract_dataflow_id_from_flow_url(flow_url)
+    if dataflow_id is None:
+        raise RefreshError(f"{flow_url} names no dataflow.")
+    constraint_id = _ACTUAL_CONSTRAINT_PREFIX + dataflow_id
+    url = (
+        f"{sdmx_rest_host(dataflow_id)}contentconstraint/{AGENCY_ID}/"
+        f"{constraint_id}/latest"
+    )
+    status, text, from_cache = get_response_text(
+        url, headers={"Accept": _CONSTRAINT_ACCEPT}, force_refresh=True
+    )
+    # With the API down, the HTTP cache may answer with an old response.
+    if from_cache:
+        raise RefreshError(f"The SDMX API did not answer {url}.")
+    if status != 200:
+        raise RefreshError(f"The SDMX API answered {url} with HTTP {status}.")
+    try:
+        constraints = json.loads(text)["data"]["contentConstraints"]
+        constraint = next(
+            c
+            for c in constraints
+            if c.get("id") == constraint_id and c.get("type") == "Actual"
+        )
+        version, valid_from = constraint["version"], constraint["validFrom"]
+        annotations = constraint.get("annotations") or []
+    except (ValueError, KeyError, TypeError, AttributeError, StopIteration) as e:
+        raise RefreshError(
+            f"{url} holds no actual content constraint {constraint_id}."
+        ) from e
+    if not isinstance(version, str) or not isinstance(valid_from, str):
+        raise RefreshError(
+            f"{constraint_id} at {url} has version {version!r} and validFrom "
+            f"{valid_from!r}; expected two strings."
+        )
+    return _Release(
+        version=version, valid_from=valid_from, obs_count=_obs_count(annotations)
+    )
+
+
+def _obs_count(annotations: object) -> int | None:
+    """The count in a constraint's ``obs_count`` annotation, or None."""
+    if not isinstance(annotations, list):
+        return None
+    for annotation in annotations:
+        if isinstance(annotation, dict) and annotation.get("id") == "obs_count":
+            title = annotation.get("title")
+            return int(title) if isinstance(title, str) and title.isdigit() else None
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -470,7 +851,7 @@ def _prune(
     held: _Held | None,
 ) -> list[str]:
     """`prune_mirror` under *held*, or a dry run when *held* is None."""
-    manifest, manifest_etag = _read_manifest(client, bucket=bucket)
+    manifest, _records, manifest_etag = _read_manifest(client, bucket=bucket)
     if manifest is None:
         # Without a manifest every object looks unnamed.
         logger.warning(f"No {MANIFEST_KEY} in {bucket}; pruned nothing.")
@@ -589,14 +970,42 @@ def _extension(url: str) -> str:
 
 def _read_manifest(
     client: S3Client, *, bucket: str
-) -> tuple[MirrorManifest | None, str | None]:
-    """The bucket's manifest and its ETag, or two Nones when it has none yet."""
+) -> tuple[MirrorManifest | None, dict[str, _ReleaseRecord], str | None]:
+    """The bucket's manifest, its entries' release records, and its ETag.
+
+    Returns None, no records, and None when the bucket has no manifest yet.
+
+    Raises:
+        MirrorManifestError: If the manifest or a release record is invalid.
+    """
     try:
         response = client.get_object(Bucket=bucket, Key=MANIFEST_KEY)
     except client.exceptions.NoSuchKey:
         logger.info(f"No {MANIFEST_KEY} in {bucket}; starting an empty manifest.")
-        return None, None
-    return parse_manifest(response["Body"].read()), response["ETag"]
+        return None, {}, None
+    body = response["Body"].read()
+    manifest = parse_manifest(body)
+    # `parse_manifest` has checked that every entry is a JSON object.
+    raw_files = json.loads(body)["files"]
+    records = {
+        url: record
+        for url, raw in raw_files.items()
+        if (record := _ReleaseRecord.parse(raw, url=url)) is not None
+    }
+    return manifest, records, response["ETag"]
+
+
+def _dump_manifest(manifest: MirrorManifest, records: dict[str, _ReleaseRecord]) -> str:
+    """`dump_manifest` with each entry's release record added to the entry.
+
+    ``parse_manifest`` ignores the record's fields, so readers of every
+    ``oda_reader`` release that reads the mirror accept the result.
+    """
+    data = json.loads(dump_manifest(manifest))
+    for url, entry in data["files"].items():
+        if (record := records.get(url)) is not None:
+            entry.update(record.dump())
+    return json.dumps(data, indent=2, sort_keys=True) + "\n"
 
 
 def _etag(client: S3Client, *, bucket: str, key: str) -> str | None:

@@ -11,15 +11,17 @@
 #   - Cloud Run job oda-mirror-refresh, running that image;
 #   - service account oda-mirror-scheduler, with run.invoker on the job;
 #   - Cloud Scheduler job oda-mirror-refresh-daily, which runs the job at 05:30 UTC;
-#   - log-based counter metric oda_mirror_manifest_published, counting the JSON line
-#     the refresher prints when it publishes the manifest with every dataset refreshed;
-#   - the alert policies in policy-*.json, matched to existing policies by displayName;
+#   - log-based counter metric oda_mirror_current, counting the JSON line the refresher
+#     prints when it publishes the manifest with every dataset holding OECD's current
+#     release;
+#   - the alert policy in policy-not-succeeding.json, matched to an existing policy by
+#     displayName;
 #   - one execution of the job, without waiting for it.
 # Running it again updates each resource in place.
 #
-# The "Job not succeeding" policy fires when that metric has had no points in 24 hours
-# for 12 hours running, which is true of a job that has never run, so the script starts
-# one at the end.
+# The "mirror not confirmed current" policy fires when that metric has had no points in
+# 24 hours for an hour running, which is true of a job that has never run, so the script
+# starts one at the end.
 #
 # The image is built from origin/main. The script refuses to run unless the checkout is
 # clean and HEAD is origin/main; --allow-unclean builds from the working tree as it is.
@@ -41,9 +43,9 @@ IMAGE_REPO="cloud-run-source-deploy"
 SECRET_ACCESS_KEY_ID="oda-mirror-r2-access-key-id"
 SECRET_SECRET_ACCESS_KEY="oda-mirror-r2-secret-access-key"
 R2_ACCOUNT_ID="8b994c58b2ba94f032bbe3bc3fd97d52"
-# Must match PUBLISHED_EVENT in scripts/mirror/refresh_oecd_mirror.py and the
+# Must match CURRENT_EVENT in scripts/mirror/refresh_oecd_mirror.py and the
 # metric name in policy-not-succeeding.json.
-PUBLISHED_METRIC="oda_mirror_manifest_published"
+CURRENT_METRIC="oda_mirror_current"
 
 RUNNER_SA="$RUNNER_SA_NAME@$PROJECT.iam.gserviceaccount.com"
 SCHEDULER_SA="$SCHEDULER_SA_NAME@$PROJECT.iam.gserviceaccount.com"
@@ -61,7 +63,7 @@ for arg in "$@"; do
     --dry-run) dry_run=1 ;;
     --allow-unclean) allow_unclean=1 ;;
     -h | --help)
-      sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -253,50 +255,37 @@ fi
 
 # --- Log-based metric -----------------------------------------------------
 
-# Counts publishes, so a --dry-run or --prune execution that exits 0 does not
-# reset the "Job not succeeding" alert.
+# Counts runs that found every dataset current, so a --dry-run or --prune execution
+# that exits 0 does not close the "mirror not confirmed current" alert.
 metric_flags=(
-  --description "Manifest publishes by $JOB with every dataset refreshed"
-  --log-filter "resource.type=\"cloud_run_job\" AND resource.labels.job_name=\"$JOB\" AND jsonPayload.event=\"$PUBLISHED_METRIC\""
+  --description "Runs of $JOB that confirmed the mirror holds OECD's current release of every dataset"
+  --log-filter "resource.type=\"cloud_run_job\" AND resource.labels.job_name=\"$JOB\" AND jsonPayload.event=\"$CURRENT_METRIC\""
 )
-if probe "${G[@]}" logging metrics describe "$PUBLISHED_METRIC"; then
-  run "${G[@]}" logging metrics update "$PUBLISHED_METRIC" "${metric_flags[@]}"
+if probe "${G[@]}" logging metrics describe "$CURRENT_METRIC"; then
+  run "${G[@]}" logging metrics update "$CURRENT_METRIC" "${metric_flags[@]}"
 else
-  run "${G[@]}" logging metrics create "$PUBLISHED_METRIC" "${metric_flags[@]}"
+  run "${G[@]}" logging metrics create "$CURRENT_METRIC" "${metric_flags[@]}"
 fi
 
-# --- Alert policies -------------------------------------------------------
+# --- Alert policy ---------------------------------------------------------
 
-policy_count=0
-for policy_file in "$here"/policy-*.json; do
-  [ -f "$policy_file" ] || continue
-  display_name="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["displayName"])' "$policy_file")"
-  filter="displayName=\"$display_name\""
-  if [ "$dry_run" -eq 1 ]; then
-    probe "${G[@]}" monitoring policies list --filter "$filter" --format 'value(name)' || true
-    existing=""
-  else
-    existing="$("${G[@]}" monitoring policies list --filter "$filter" --format 'value(name)')"
-  fi
-  matches="$(printf '%s' "$existing" | grep -c . || true)"
-  if [ "$matches" -gt 1 ]; then
-    echo "$matches alert policies are named '$display_name'; delete the extras and rerun." >&2
-    exit 1
-  elif [ "$matches" -eq 1 ]; then
-    run "${G[@]}" monitoring policies update "$existing" --policy-from-file "$policy_file"
-  else
-    run "${G[@]}" monitoring policies create --policy-from-file "$policy_file"
-  fi
-  policy_count=$((policy_count + 1))
-done
-if [ "$policy_count" -eq 0 ]; then
-  echo "Found no policy-*.json in $here." >&2
-  exit 1
-fi
+policy_file="$here/policy-not-succeeding.json"
+display_name="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["displayName"])' "$policy_file")"
+filter="displayName=\"$display_name\""
 if [ "$dry_run" -eq 1 ]; then
-  echo "Printed the commands for $policy_count alert policies."
+  probe "${G[@]}" monitoring policies list --filter "$filter" --format 'value(name)' || true
+  existing=""
 else
-  echo "Applied $policy_count alert policies."
+  existing="$("${G[@]}" monitoring policies list --filter "$filter" --format 'value(name)')"
+fi
+matches="$(printf '%s' "$existing" | grep -c . || true)"
+if [ "$matches" -gt 1 ]; then
+  echo "$matches alert policies are named '$display_name'; delete the extras and rerun." >&2
+  exit 1
+elif [ "$matches" -eq 1 ]; then
+  run "${G[@]}" monitoring policies update "$existing" --policy-from-file "$policy_file"
+else
+  run "${G[@]}" monitoring policies create --policy-from-file "$policy_file"
 fi
 
 # --- First execution ------------------------------------------------------

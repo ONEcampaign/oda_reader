@@ -87,7 +87,9 @@ class MirrorFile:
         object: The bucket key, ``oecd/<dataset>/<sha256><ext>``.
         size: The file's size in bytes.
         sha256: The file's SHA-256, lowercase hex.
-        checked_at: The last time the refresher saw OECD serve *token*.
+        checked_at: The last time the refresher confirmed that these bytes
+            are OECD's current release, from OECD's file server serving
+            *token* or from OECD's content constraint for the dataset.
         last_modified: OECD's raw ``Last-Modified`` header for these bytes,
             or None when the refresher has not recorded it. A reader reports
             its date as the copy's ``published`` date.
@@ -443,9 +445,9 @@ def mirror_may_replace(
     - With both dates, the mirror's copy replaces a cached copy OECD last
       modified earlier. Equal dates keep the cached copy.
     - With a manifest entry that lacks the date, the mirror's copy replaces
-      a cached copy OECD last modified before the refresher last saw OECD
-      serve *m* (``m.checked_at``), since a copy OECD modified before then
-      is no newer than *m*.
+      a cached copy OECD last modified before the refresher last confirmed
+      *m* as OECD's current release (``m.checked_at``), since a copy OECD
+      modified before then is no newer than *m*.
     - With a record that lacks the date (a file cached before oda_reader
       1.16.0, or a mirror copy taken before the manifest recorded the
       date), its download time stands in for it, since the bytes cannot
