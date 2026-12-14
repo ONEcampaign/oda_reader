@@ -408,9 +408,13 @@ def _prune(s3, *datasets, dry_run=False):
     )
 
 
+def _lines(capsys) -> list[dict]:
+    """The JSON lines a run printed to standard output."""
+    return [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+
+
 def _current_lines(capsys) -> list[dict]:
-    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
-    return [line for line in lines if line["event"] == refresher.CURRENT_EVENT]
+    return [line for line in _lines(capsys) if line["event"] == refresher.CURRENT_EVENT]
 
 
 def _record(
@@ -746,14 +750,31 @@ def test_dry_run_writes_and_downloads_nothing(oecd):
 
 
 @pytest.mark.parametrize(
-    "outcome", ["complete", "dataset failed", "waiting", "dry run", "prune"]
+    ("outcome", "refused"),
+    [
+        ("complete", None),
+        ("dataset failed", "dac2a 1.7"),
+        ("both refused", "dac1 1.7, dac2a 1.7"),
+        ("release read failed", None),
+        ("corrupt download", None),
+        ("waiting", None),
+        ("dry run", None),
+        ("prune", None),
+    ],
 )
 def test_current_line_marks_only_a_publish_with_every_dataset_current(
-    oecd, capsys, outcome
+    oecd, capsys, outcome, refused
 ):
     s3 = FakeS3()
-    if outcome == "dataset failed":
+    if outcome in ("dataset failed", "both refused", "dry run"):
         oecd.files["dac2a"].challenge = True
+        oecd.files["dac2a"].probe_refused = outcome != "dataset failed"
+    if outcome == "both refused":
+        oecd.files["dac1"].probe_refused = True
+    if outcome == "release read failed":
+        oecd.constraint_status[_dataflow("dac2a")] = 500
+    if outcome == "corrupt download":
+        oecd.files["dac2a"].body = _NOT_A_ZIP
     if outcome == "waiting":
         # OECD published dac2a two hours ago and still serves the old file.
         oecd.publish("dac2a", _FRESH)
@@ -767,7 +788,14 @@ def test_current_line_marks_only_a_publish_with_every_dataset_current(
     else:
         _run(s3, "dac1", "dac2a", dry_run=outcome == "dry run")
 
-    lines = _current_lines(capsys)
+    printed = _lines(capsys)
+    lines = [line for line in printed if line["event"] == refresher.CURRENT_EVENT]
+    # One line per run, naming each refused dataset with OECD's release.
+    assert [
+        line["datasets"]
+        for line in printed
+        if line["event"] == "oda_mirror_manual_refresh_needed"
+    ] == ([refused] if refused else [])
     if outcome != "complete":
         assert lines == []
         return
@@ -783,14 +811,15 @@ def test_current_line_marks_only_a_publish_with_every_dataset_current(
     ]
 
 
-def test_conflicted_publish_prints_no_current_line(oecd, capsys):
+def test_conflicted_publish_prints_no_json_line(oecd, capsys):
+    oecd.files["dac2a"].probe_refused = True
     s3 = FakeS3()
     s3.on_upload = lambda: s3.write_manifest({})
 
     with pytest.raises(refresher.RefreshConflictError):
-        _run(s3, "dac1")
+        _run(s3, "dac1", "dac2a")
 
-    assert _current_lines(capsys) == []
+    assert _lines(capsys) == []
 
 
 def test_main_turns_mirror_off_and_exits_non_zero_on_failure(oecd, monkeypatch):
@@ -1021,14 +1050,13 @@ def test_new_release_with_a_new_file_is_downloaded_and_confirmed(oecd, capsys):
 
 @pytest.mark.parametrize("refused", ["version request", "download"])
 def test_new_release_the_file_server_refuses_fails_naming_the_release(
-    oecd, monkeypatch, capsys, caplog, refused
+    oecd, gcloud, monkeypatch, capsys, caplog, refused
 ):
     monkeypatch.setenv(MIRROR_ENV_VAR, "https://bulk.example.org/oecd/")
     monkeypatch.setenv("R2_BUCKET", _BUCKET)
     s3 = FakeS3()
     monkeypatch.setattr(refresher, "_client_from_env", lambda: s3)
     url, old = _seed_confirmed(s3, oecd, "crs", _PREVIOUS)
-    record = s3.records()[url]
     if refused == "version request":
         oecd.files["crs"].probe_refused = True
     else:
@@ -1037,13 +1065,45 @@ def test_new_release_the_file_server_refuses_fails_naming_the_release(
 
     assert refresher.main(["--dataset", "crs", "--dataset", "dac1"]) == 1
 
+    # The entry is unchanged, and its record starts the release's grace.
     assert s3.manifest().files[url] == old
-    assert s3.records()[url] == record
+    waiting = _record(
+        _CURRENT, first_seen=_RUN_AT, confirmed_at=None, downloaded=_PREVIOUS
+    )
+    assert s3.records()[url] == waiting
     assert oecd.files["dac1"].url in s3.manifest().files
-    assert _current_lines(capsys) == []
+    [line] = _lines(capsys)
+    assert line == {
+        "severity": "ERROR",
+        "message": line["message"],
+        "event": "oda_mirror_manual_refresh_needed",
+        "datasets": "crs 1.7",
+        "releases": {"crs": _CURRENT.dump()},
+    }
+    assert "crs 1.7" in line["message"]
+    assert "mirror/manual-refresh.sh" in line["message"]
     # The message names the release and the manual refresh.
     for fact in (_CURRENT.valid_from, f"refused the {refused}", "manual-refresh.sh"):
         assert fact in caplog.text
+
+    # OECD never changes the file. A manual refresh waits out the grace from
+    # the job's first reading, then confirms the unchanged file.
+    crs = oecd.files["crs"]
+    crs.probe, crs.probe_refused, crs.challenge = '"crs-1"', False, False
+    _serve_manifest(monkeypatch, s3)
+    for at, outcome in [
+        (_RUN_AT + refresher.RELEASE_GRACE - timedelta(seconds=1), ([], ["crs"], [])),
+        (_RUN_AT + refresher.RELEASE_GRACE, (["crs"], [], [])),
+    ]:
+        monkeypatch.setattr(refresher, "_now", lambda at=at: at)
+        assert _stage("crs") == outcome
+    [name] = gcloud.staging.objects
+    assert name.startswith("oecd/crs/confirm-")
+
+    assert _ingest(s3, gcloud.staging, "crs") == []
+
+    confirmed_at = _RUN_AT + refresher.RELEASE_GRACE
+    assert s3.records()[url] == dataclasses.replace(waiting, confirmed_at=confirmed_at)
 
 
 def test_new_release_with_an_unchanged_file_waits_then_is_confirmed(
@@ -1309,7 +1369,7 @@ def test_stage_stages_new_files_and_confirmations_and_skips_current_datasets(
     oecd.files["dac2a"].last_modified = _SEP
     _serve_manifest(monkeypatch, s3)
 
-    assert _stage("dac1", "crs", "dac2a") == (["crs", "dac2a"], [])
+    assert _stage("dac1", "crs", "dac2a") == (["crs", "dac2a"], [], [])
 
     assert oecd.webfs_requests() == [crs_url, crs_url, dac2a_url]
     assert oecd.downloads == [crs_url]
@@ -1359,6 +1419,8 @@ def test_stage_stages_new_files_and_confirmations_and_skips_current_datasets(
         ("every dataset current", refresher.EXIT_NOTHING_TO_STAGE),
         ("confirmed without Last-Modified", 0),
         ("staged", 0),
+        ("waiting", refresher.EXIT_WAITING),
+        ("staged and waiting", 0),
         ("one refused", refresher.EXIT_PARTLY_STAGED),
         ("all refused", 1),
         ("upload refused", 1),
@@ -1374,6 +1436,12 @@ def test_stage_exit_code_says_what_was_staged(
     elif case == "confirmed without Last-Modified":
         _seed_confirmed(s3, oecd, "dac1", _CURRENT)
         _seed_confirmed(s3, oecd, "dac2a", _CURRENT, last_modified=None)
+    elif case in ("waiting", "staged and waiting"):
+        # OECD published dac1 two hours ago and still serves the mirror's file.
+        _seed_confirmed(s3, oecd, "dac1", _CURRENT)
+        oecd.publish("dac1", _FRESH)
+        if case == "waiting":
+            _seed_confirmed(s3, oecd, "dac2a", _CURRENT)
     else:
         s3.write_manifest({})
     if case in ("one refused", "all refused"):
@@ -1401,6 +1469,14 @@ def test_stage_exit_code_says_what_was_staged(
         assert "from this machine too" in caplog.text
     if case == "upload refused":
         assert "manual refresh group" in caplog.text
+    if "waiting" in case:
+        # Nothing is staged for dac1, and the log says to try again later.
+        assert not any("/oecd/dac1/" in call[-1] for call in gcloud.calls)
+        assert "dac1: OECD has published release 1.8" in caplog.text
+        assert "try again in a few hours" in caplog.text.lower()
+    if case == "staged and waiting":
+        [name] = gcloud.staging.objects
+        assert "/oecd/dac2a/" in name
 
 
 def test_staged_file_is_published_and_then_deleted(oecd, gcloud, monkeypatch, capsys):
@@ -1410,7 +1486,7 @@ def test_staged_file_is_published_and_then_deleted(oecd, gcloud, monkeypatch, ca
     oecd.files["crs"].body = _zip(b"crs v2")
     oecd.files["crs"].last_modified = _OCT
     _serve_manifest(monkeypatch, s3)
-    assert _stage("crs") == (["crs"], [])
+    assert _stage("crs") == (["crs"], [], [])
     [name] = gcloud.staging.objects
     staged_requests = len(oecd.requests)
     gcloud.staging.log = s3.ops
@@ -1475,14 +1551,35 @@ def test_staged_confirmation_confirms_the_unchanged_file(
     s3.objects[old.object] = _zip(b"dac1")
     oecd.publish("dac1", release)
     _serve_manifest(monkeypatch, s3)
-    assert _stage("dac1") == (["dac1"], [])
+    # The confirmation counts from when the stage asked OECD.
+    staged_at = _T0 + timedelta(hours=1)
+    if confirmed:
+        assert _stage("dac1") == (["dac1"], [], [])
+    else:
+        # A stage within the grace waits; a confirmation staged anyway, as
+        # by an older checkout, leaves the entry waiting.
+        assert _stage("dac1") == ([], ["dac1"], [])
+        assert gcloud.staging.objects == {}
+        staged = refresher._StagedFile(
+            url=url,
+            token=old.token,
+            token_kind="etag",
+            last_modified=None,
+            release=release,
+            staged_at=staged_at,
+        )
+        body = json.dumps(staged.dump()).encode()
+        gcloud.staging.put(
+            f"oecd/dac1/confirm-{hashlib.sha256(body).hexdigest()}.json",
+            body,
+            staged.dump(),
+            created=staged_at,
+        )
     assert oecd.downloads == []
 
     assert _ingest(s3, gcloud.staging, "dac1") == []
 
     assert [op for op in s3.ops if op[0] == "upload"] == []
-    # The confirmation counts from when the stage asked OECD.
-    staged_at = _T0 + timedelta(hours=1)
     assert s3.records() == {
         url: _record(
             release,

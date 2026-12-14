@@ -14,14 +14,17 @@
 #   2. It runs the Cloud Run job oda-mirror-ingest and waits. The job runs the
 #      refresher's --ingest-staged mode, checks what was staged, and publishes it to the
 #      mirror.
-# When every dataset is already current, it says so and stops after step 1.
+# When every dataset is already current, it says so and stops after step 1. When OECD
+# has published a release but its file server still serves the old file, step 1 stages
+# nothing for that dataset; if nothing else was staged, the script says to try again in
+# a few hours and stops after step 1.
 #
 # Arguments go to step 1, for example --dataset dac1. Safe to run again.
 # Refuses to run unless the checkout is on main, since the refresher imports this
 # checkout's oda_reader; set ODA_MIRROR_ALLOW_BRANCH=1 to run from another branch.
 #
-# Exit codes: 0 when the job ran and everything staged was published, or nothing
-# needed refreshing; 1 otherwise.
+# Exit codes: 0 when the job ran and everything staged was published, when nothing
+# needed refreshing, or when OECD has not published the new files yet; 1 otherwise.
 set -euo pipefail
 
 PROJECT="prod-fin-observatory"
@@ -29,10 +32,11 @@ REGION="europe-west1"
 # Must match INGEST_JOB in mirror/cloudrun/deploy.sh. The group may run it only as
 # deployed, so this script passes it no arguments.
 JOB="oda-mirror-ingest"
-# Must match EXIT_NOTHING_TO_STAGE and EXIT_PARTLY_STAGED in
+# Must match EXIT_NOTHING_TO_STAGE, EXIT_PARTLY_STAGED and EXIT_WAITING in
 # scripts/mirror/refresh_oecd_mirror.py.
 EXIT_NOTHING_TO_STAGE=3
 EXIT_PARTLY_STAGED=4
+EXIT_WAITING=5
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
@@ -74,6 +78,11 @@ case "$status" in
   "$EXIT_PARTLY_STAGED")
     echo
     echo "Some datasets could not be staged; the log above says why. Publishing the rest."
+    ;;
+  "$EXIT_WAITING")
+    echo
+    echo "OECD has not published the new files yet; try again in a few hours."
+    exit 0
     ;;
   *)
     echo
