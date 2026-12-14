@@ -37,7 +37,7 @@ from oda_reader.download.mirror import (
     parse_manifest,
 )
 from oda_reader.download.version_discovery import sdmx_rest_host
-from oda_reader.exceptions import BulkDownloadChallengeError
+from oda_reader.exceptions import BulkDownloadChallengeError, BulkDownloadHTTPError
 from scripts.mirror import refresh_oecd_mirror as refresher
 
 _BUCKET = "test-bucket"
@@ -252,6 +252,10 @@ class FakeFile:
     # OECD refuses this many requests for the file, probe or download, then
     # answers as the fields above say.
     refusals: int = 0
+    # Seconds each refused request takes on the refresher's clock.
+    refusal_seconds: float = 0
+    # Whether the download ends in a 429 after `_stream_to_file`'s own retries.
+    throttled: bool = False
     last_modified: str | None = None  # the Last-Modified header OECD sends
 
 
@@ -305,6 +309,7 @@ def oecd(monkeypatch):
     releases = {_dataflow(name): _CURRENT for name in BULK_DATASETS}
     constraint_status: dict[str, int] = {}
     sleeps: list[float] = []
+    clock = [0.0]
 
     def resolve(flow_url, label, latest_flow=None, *, bypass_annotation_cache=False):
         assert bypass_annotation_cache
@@ -344,6 +349,10 @@ def oecd(monkeypatch):
         f = by_url[url]
         downloads.append(url)
         requests.append(url)
+        if f.throttled:
+            raise BulkDownloadHTTPError(status_code=429, url=url, body="")
+        if f.refusals or f.challenge:
+            clock[0] += f.refusal_seconds
         if f.refusals:
             f.refusals -= 1
             raise BulkDownloadChallengeError(
@@ -361,6 +370,8 @@ def oecd(monkeypatch):
     def probe(url):
         f = by_url[url]
         requests.append(url)
+        if f.refusals or f.probe_refused:
+            clock[0] += f.refusal_seconds
         if f.refusals:
             f.refusals -= 1
             return BulkProbe(None, refused=True)
@@ -376,8 +387,14 @@ def oecd(monkeypatch):
     monkeypatch.setattr(refresher, "_stream_to_file", stream)
     ticks = iter(_T0 + timedelta(hours=i) for i in range(1, 1000))
     monkeypatch.setattr(refresher, "_now", lambda: next(ticks))
+
     # Retries of refused requests wait through this, not a real sleep.
-    monkeypatch.setattr(refresher, "_sleep", sleeps.append)
+    def sleep(seconds):
+        sleeps.append(seconds)
+        clock[0] += seconds
+
+    monkeypatch.setattr(refresher, "_sleep", sleep)
+    monkeypatch.setattr(refresher, "_clock", lambda: clock[0])
 
     return FakeOecd(
         files=files,
@@ -775,6 +792,8 @@ def test_dry_run_writes_and_downloads_nothing(oecd):
         ("dataset failed", "dac2a 1.7"),
         ("both refused", "dac1 1.7, dac2a 1.7"),
         ("retry budget spent", "dac1 1.7, dac2a 1.7"),
+        ("slow refusals", "dac1 1.7"),
+        ("download throttled", "dac2a 1.7"),
         ("release read failed", None),
         ("corrupt download", None),
         ("waiting", None),
@@ -798,6 +817,13 @@ def test_current_line_marks_only_a_publish_with_every_dataset_current(
     # served.
     if outcome == "probe served on retry":
         oecd.files["dac2a"].refusals = 2
+    if outcome == "slow refusals":
+        # Each refused probe takes 150 s, which the budget counts with the
+        # waits, so a fourth retry would overrun it.
+        oecd.files["dac1"].probe_refused = True
+        oecd.files["dac1"].refusal_seconds = 150
+    if outcome == "download throttled":
+        oecd.files["dac2a"].throttled = True
     if outcome == "download served on retry":
         oecd.files["dac2a"].refusals = 1
         oecd.files["dac2a"].probe_refused = False
@@ -834,6 +860,7 @@ def test_current_line_marks_only_a_publish_with_every_dataset_current(
         "dataset failed": 4,
         "both refused": 8,
         "retry budget spent": 4,
+        "slow refusals": 3,
         "dry run": 4,
     }.get(outcome, 0)
     assert len(oecd.sleeps) == retries
@@ -1776,22 +1803,45 @@ def test_staged_crs_file_is_published_without_one_for_crs_reduced(oecd, capsys):
     assert _current_lines(capsys) == []
 
 
-def test_newest_staged_file_wins_and_older_ones_are_deleted(oecd):
+@pytest.mark.parametrize("newest", ["file", "waiting confirmations"])
+def test_newest_staged_file_wins_and_older_ones_are_deleted(oecd, newest):
     s3 = FakeS3()
     staging = FakeStaging()
-    url, _ = _seed_confirmed(s3, oecd, "dac1", _PREVIOUS)
+    url, entry = _seed_confirmed(s3, oecd, "dac1", _PREVIOUS)
     older, newer = _zip(b"dac1 v2"), _zip(b"dac1 v3")
-    for minutes, body in [(1, older), (2, newer)]:
+    files = [(1, older), (2, newer)] if newest == "file" else [(1, newer)]
+    for minutes, body in files:
         staging.put(
             f"oecd/dac1/{hashlib.sha256(body).hexdigest()}.zip",
             body,
             _staged(oecd, "dac1", body).dump(),
             created=_T0 + timedelta(minutes=minutes),
         )
+    if newest == "waiting confirmations":
+        # Staged after the download, while the record still names the
+        # previous release, so each would only start the grace. The file wins.
+        for minutes in (2, 3):
+            staged_at = _T0 + timedelta(minutes=minutes)
+            staged = refresher._StagedFile(
+                url=url,
+                token=entry.token,
+                token_kind="etag",
+                last_modified=_SEP,
+                release=_CURRENT,
+                staged_at=staged_at,
+            )
+            body = json.dumps(staged.dump()).encode()
+            staging.put(
+                f"oecd/dac1/confirm-{hashlib.sha256(body).hexdigest()}.json",
+                body,
+                staged.dump(),
+                created=staged_at,
+            )
 
     assert _ingest(s3, staging, "dac1") == []
 
     assert s3.manifest().files[url].sha256 == hashlib.sha256(newer).hexdigest()
+    assert s3.records()[url].confirms(_CURRENT)
     assert not any(
         k.endswith(f"{hashlib.sha256(older).hexdigest()}.zip") for k in s3.objects
     )

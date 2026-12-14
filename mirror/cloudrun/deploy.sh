@@ -18,7 +18,7 @@
 #     bucket, and run oda-mirror-ingest without overrides and wait for it; skipped with a
 #     warning while MANUAL_REFRESH_GROUP is empty;
 #   - service account oda-mirror-scheduler, with run.invoker on the job;
-#   - Cloud Scheduler job oda-mirror-refresh-daily, which runs the job at 05:30 UTC;
+#   - Cloud Scheduler job oda-mirror-refresh-daily, which runs the job hourly, on the hour;
 #   - log-based counter metric oda_mirror_current, counting the JSON line either job
 #     prints when it publishes the manifest with every dataset holding OECD's current
 #     release;
@@ -49,8 +49,11 @@ JOB="oda-mirror-refresh"
 # Runs only --ingest-staged, for mirror/manual-refresh.sh. Must match INGEST_JOB there
 # and the job names in policy-not-succeeding.json.
 INGEST_JOB="oda-mirror-ingest"
+# The name predates the hourly schedule; it stays, since commands and alerts name it.
 SCHEDULER_JOB="oda-mirror-refresh-daily"
-SCHEDULE="30 5 * * *"
+# Hourly, so the job picks up a release within the hour. A run with every dataset
+# current reads six content constraints and sends nothing to OECD's file server.
+SCHEDULE="0 * * * *"
 RUNNER_SA_NAME="oda-mirror-refresher"
 SCHEDULER_SA_NAME="oda-mirror-scheduler"
 BUILDER_SA_NAME="oda-mirror-builder"
@@ -317,6 +320,7 @@ run "${G[@]}" run jobs add-iam-policy-binding "$JOB" \
 scheduler_flags=(
   --location "$REGION"
   --schedule "$SCHEDULE"
+  --description "Runs Cloud Run job $JOB hourly, on the hour"
   --time-zone UTC
   --uri "$RUN_URI"
   --http-method POST

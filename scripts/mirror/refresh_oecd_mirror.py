@@ -96,7 +96,7 @@ OECD has not served the new file yet and exits `EXIT_WAITING` when it staged
 nothing else.
 
 ``--ingest-staged`` then runs in the Cloud Run job ``oda-mirror-ingest``,
-which alone with the daily job holds the R2 credentials. Under the lease it lists each dataset's staged objects, newest
+which alone with the hourly job holds the R2 credentials. Under the lease it lists each dataset's staged objects, newest
 first, and applies the first one that passes every check: its name and
 metadata, OECD's URL and current release as the job reads them, and for a
 file its size, SHA-256 and zip or parquet format. A file is stored and
@@ -183,6 +183,7 @@ from oda_reader.download.mirror import (
 )
 from oda_reader.download.version_discovery import AGENCY_ID, sdmx_rest_host
 from oda_reader.exceptions import (
+    BulkDownloadChallengeError,
     BulkDownloadHTTPError,
     BulkPayloadCorruptError,
     validate_payload_or_raise,
@@ -217,10 +218,12 @@ MANUAL_REFRESH_EVENT = "oda_mirror_manual_refresh_needed"
 MANUAL_REFRESH_AFTER = timedelta(hours=4)
 # Cloudflare in front of OECD's file server often challenges one request from
 # Cloud Run and serves the same request a few seconds later. A refresh retries
-# a refused version request or download up to REFUSAL_RETRIES more times,
-# REFUSAL_RETRY_DELAY apart plus up to REFUSAL_RETRY_JITTER, and spends at
-# most REFUSAL_RETRY_BUDGET waiting across the run. After that a refusal
-# fails its dataset at once.
+# a refused version request, or a download refused with a challenge or a 403,
+# up to REFUSAL_RETRIES more times, REFUSAL_RETRY_DELAY apart plus up to
+# REFUSAL_RETRY_JITTER. The refused attempts and the waits between them share
+# REFUSAL_RETRY_BUDGET across the run; after that a refusal fails its dataset
+# at once. A download refused with a 429 is not retried, since
+# `_stream_to_file` has already waited out the Retry-After it allows.
 REFUSAL_RETRIES = 4
 REFUSAL_RETRY_DELAY = timedelta(seconds=20)
 REFUSAL_RETRY_JITTER = timedelta(seconds=3)
@@ -334,19 +337,32 @@ def _sleep(seconds: float) -> None:
     time.sleep(seconds)
 
 
+def _clock() -> float:
+    """Seconds on a monotonic clock. Tests replace it."""
+    return time.monotonic()
+
+
 @dataclasses.dataclass(slots=True)
 class _RefusalRetries:
     """What is left of one run's `REFUSAL_RETRY_BUDGET`, in seconds."""
 
     remaining: float
 
-    def wait(self, dataset: str, request: str, attempt: int) -> bool:
-        """Wait before retry *attempt* of a refused *request*, if allowed.
+    def wait(self, dataset: str, request: str, attempt: int, *, elapsed: float) -> bool:
+        """Charge a refused attempt, then wait before retry *attempt*, if allowed.
+
+        Args:
+            dataset: The `BULK_DATASETS` name, for the log.
+            request: What was refused, for the log.
+            attempt: The number of the retry to wait for, from 1.
+            elapsed: How long the refused attempt took, in seconds. It is
+                charged to the budget whether or not a retry follows.
 
         Returns:
             True after waiting, False when *attempt* is past
             `REFUSAL_RETRIES` or the wait would overrun the budget.
         """
+        self.remaining -= elapsed
         delay = REFUSAL_RETRY_DELAY.total_seconds() + random.uniform(
             0, REFUSAL_RETRY_JITTER.total_seconds()
         )
@@ -988,10 +1004,16 @@ def _refresh_dataset(
             waited=None if current is None else now - first_seen,
         )
 
+    # A probe is one request, which `_probe_bulk_file` does not retry, so
+    # any refusal is retried here.
+    started = _clock()
     probe = _probe_bulk_file(url)
     attempt = 1
-    while probe.refused and retries.wait(dataset, "version request", attempt):
+    while probe.refused and retries.wait(
+        dataset, "version request", attempt, elapsed=_clock() - started
+    ):
         attempt += 1
+        started = _clock()
         probe = _probe_bulk_file(url)
     probed = probe.token
     if probe.refused:
@@ -1030,13 +1052,20 @@ def _refresh_dataset(
         path = Path(tmp) / f"download{extension}"
         attempt = 1
         while True:
+            started = _clock()
             try:
                 delivery = _stream_to_file(url, _DOWNLOAD_HEADERS, path)
                 break
             except BulkDownloadHTTPError as e:
                 if not _refused(e):
                     raise
-                if not retries.wait(dataset, "download", attempt):
+                # A 429 has had its Retry-After retries in `_stream_to_file`.
+                challenged = (
+                    isinstance(e, BulkDownloadChallengeError) or e.status_code == 403
+                )
+                if not challenged or not retries.wait(
+                    dataset, "download", attempt, elapsed=_clock() - started
+                ):
                     raise refused("download") from e
                 attempt += 1
         if delivery is None or delivery.version is None:
@@ -1660,7 +1689,7 @@ def _stage_dataset(
         # An ingest applies a confirmation as `_unchanged_file` does, which
         # waits out the grace for a release the manifest does not confirm.
         # Inside the grace the confirmation is still staged, so the ingest
-        # records the release's first_seen even when no daily run has.
+        # records the release's first_seen even when no hourly run has.
         first_seen = _first_seen(release, record=record, entry=entry, now=staged_at)
         confirmed = record is not None and record.confirms(release)
         waiting = not confirmed and staged_at - first_seen < RELEASE_GRACE
@@ -1940,9 +1969,12 @@ def _ingest_dataset(
     Objects that fail a check are rejected, and the dataset fails. Objects
     staged before the manifest entry's ``checked_at`` are skipped, and the
     dataset does not fail. Objects older than the one applied are
-    superseded. All of them are deleted after the publish with the one
-    applied. With nothing applied, the dataset is current when its entry is
-    confirmed for OECD's current release, as in a refresh.
+    superseded. A confirmation that leaves the entry waiting out
+    `RELEASE_GRACE` records the release's first sighting but supersedes only
+    older confirmations: an older staged file is still applied if it passes,
+    since a download beats a wait. All of them are deleted after the publish
+    with the one applied. With nothing applied, the dataset is current when
+    its entry is confirmed for OECD's current release, as in a refresh.
 
     Raises:
         RefreshError: If the SDMX API does not return the dataset's release,
@@ -1962,9 +1994,21 @@ def _ingest_dataset(
     rejected: list[_StagedObject] = []
     # Objects staged before the entry was last confirmed.
     stale: list[_StagedObject] = []
+    # The newest confirmation, when it left the entry waiting out the grace,
+    # and the older confirmations it supersedes.
+    waiting: list[_StagedObject] = []
 
     with tempfile.TemporaryDirectory(prefix="oda-mirror-") as tmp:
         for index, obj in enumerate(objects):
+            name = obj.name.removeprefix(f"{OBJECT_PREFIX}{dataset}/")
+            confirmation = _STAGED_CONFIRMATION_RE.fullmatch(name) is not None
+            if waiting and confirmation:
+                logger.info(
+                    f"{dataset}: gs://{staging.name}/{obj.name} is older than "
+                    f"{waiting[0].name}; deleting it after the publish."
+                )
+                waiting.append(obj)
+                continue
             try:
                 result = _apply_staged(
                     client,
@@ -1994,6 +2038,11 @@ def _ingest_dataset(
                 )
                 stale.append(obj)
                 continue
+            if result is None:
+                # Only a confirmation inside the grace leaves the entry
+                # unconfirmed. An older staged file may still apply.
+                waiting.append(obj)
+                continue
             superseded = objects[index + 1 :]
             for old in superseded:
                 logger.info(
@@ -2002,7 +2051,7 @@ def _ingest_dataset(
                 )
             return _IngestOutcome(
                 release=result,
-                delete=[*rejected, *stale, obj, *superseded],
+                delete=[*rejected, *stale, *waiting, obj, *superseded],
                 rejected=[o.name for o in rejected],
             )
 
@@ -2023,7 +2072,7 @@ def _ingest_dataset(
         )
     return _IngestOutcome(
         release=release if stamped else None,
-        delete=[*rejected, *stale],
+        delete=[*rejected, *stale, *waiting],
         rejected=[o.name for o in rejected],
     )
 
@@ -2158,7 +2207,7 @@ def _apply_staged(
             )
         record = records.get(url)
         # The release was seen no later than the stage, even when no run of
-        # the daily job has read it.
+        # the hourly job has read it.
         first_seen = min(
             _first_seen(release, record=record, entry=entry, now=staged_at), staged_at
         )
