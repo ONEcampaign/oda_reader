@@ -17,8 +17,9 @@
 #   - one execution of the job, without waiting for it.
 # Running it again updates each resource in place.
 #
-# The "Job not succeeding" policy fires when that metric has no points in 36 hours,
-# which is true of a job that has never run, so the script starts one at the end.
+# The "Job not succeeding" policy fires when that metric has had no points in 24 hours
+# for 12 hours running, which is true of a job that has never run, so the script starts
+# one at the end.
 #
 # The image is built from origin/main. The script refuses to run unless the checkout is
 # clean and HEAD is origin/main; --allow-unclean builds from the working tree as it is.
@@ -60,7 +61,7 @@ for arg in "$@"; do
     --dry-run) dry_run=1 ;;
     --allow-unclean) allow_unclean=1 ;;
     -h | --help)
-      sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)

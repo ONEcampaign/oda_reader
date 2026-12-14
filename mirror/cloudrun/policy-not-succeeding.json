@@ -10,8 +10,8 @@
     {
       "displayName": "no oda-mirror-refresh manifest publish in 36 hours",
       "conditionPrometheusQueryLanguage": {
-        "query": "(sum(sum_over_time(logging_googleapis_com:user_oda_mirror_manifest_published{monitored_resource=\"cloud_run_job\",job_name=\"oda-mirror-refresh\",location=\"europe-west1\"}[36h])) < 1) or absent_over_time(logging_googleapis_com:user_oda_mirror_manifest_published{monitored_resource=\"cloud_run_job\",job_name=\"oda-mirror-refresh\",location=\"europe-west1\"}[36h])",
-        "duration": "0s",
+        "query": "(sum(sum_over_time(logging_googleapis_com:user_oda_mirror_manifest_published{monitored_resource=\"cloud_run_job\",job_name=\"oda-mirror-refresh\",location=\"europe-west1\"}[24h])) < 1) or absent_over_time(logging_googleapis_com:user_oda_mirror_manifest_published{monitored_resource=\"cloud_run_job\",job_name=\"oda-mirror-refresh\",location=\"europe-west1\"}[24h])",
+        "duration": "43200s",
         "evaluationInterval": "3600s",
         "disableMetricValidation": true
       }
