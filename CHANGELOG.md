@@ -2,28 +2,26 @@
 
 ## 1.18.2 (2026-12-19)
 
-- **ODA Reader asks the OECD at addresses that change every hour.** The OECD's caches answer by
-  address, and they hold copies for up to 30 days for the API of CRS, CPA and Multisystem, two
-  hours for DAC1 and DAC2, and several days for bulk files (a DAC1 file was 5.5 days old on 18
-  December 2026). A request for a dataflow, its content constraint or a bulk file now carries a
-  stamp that changes every hour, so a replaced bulk file is read within about an hour. `refresh=True`
-  and `clear_version_cache()` use a stamp to the second and reach the OECD's own answer.
+- **New bulk files and releases are found sooner.** The OECD's servers keep copies of their answers
+  and return the copy when the same address is asked again: for up to 30 days for the API of CRS,
+  CPA and Multisystem, two hours for DAC1 and DAC2, and several days for bulk files. On 18 December
+  2026 the copy of the DAC1 file was 5.5 days old, and `label_release()` still gave v20261006 for
+  CRS and Multisystem after the OECD's listing said v20261218. ODA Reader now adds the hour to the
+  addresses it asks. It reads a replaced bulk file within about an hour, and its release label,
+  address and version within about a day. `refresh=True` asks the OECD itself.
 
-- **`label_release()` and the file address are at most about a day old.** On 18 December 2026
-  `label_release()` still gave v20261006 for CRS and Multisystem after the OECD's listing said
-  v20261218. The label, the file address and the version now come from one request, and the local
-  cache keeps that answer for a day at most.
+- **Data the OECD replaces under the same version is found within about a day for CRS, CPA and
+  Multisystem too.** It could stay hidden for 30 days. This applies to `download_crs()`,
+  `download_cpa()` and `download_multisystem()` when the query ends with a year or has no end. When
+  the OECD still answers with data from before the replacement, the `download_*()` functions return
+  it with a warning and do not cache it.
 
-- **The search for following versions that 1.18.1 added is gone.** A version lookup takes one
-  request. When the OECD does not answer the stamped address, ODA Reader asks the plain address,
-  logs a warning and treats the answer as possibly old.
+- **Finding the latest version takes one request.** 1.18.1 also asked for the versions that could
+  follow. When the OECD refuses the new form of address, ODA Reader asks the plain one and logs a
+  warning that the answer may be old.
 
-- **CRS, CPA and Multisystem data the OECD reloads under the same version is read once the daily
-  check sees the new load time.** It could stay hidden for 30 days. A query for whole years ends
-  at the time of day the data was loaded, which gives the same rows and a new address after each
-  load. An answer from before the load is returned with a warning and stored in neither cache. A
-  query whose end is a date string, or API version 2, keeps the OECD's copy for up to 30 days, but
-  an old copy is recognised after a load.
+- **The message of `BulkDownloadChallengeError` links to the OECD's current file.** The link is also
+  in the new attribute `browser_url`, and `register_bulk_file()` accepts it as `url`.
 
 ## 1.18.1 (2026-12-18)
 

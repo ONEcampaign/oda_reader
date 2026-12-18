@@ -23,6 +23,7 @@ from pathlib import Path
 import pytest
 
 from oda_reader._cache.manager import Delivery
+from oda_reader._http_primitives import Answer
 from oda_reader.download import version_discovery
 from oda_reader.download.download_tools import (
     BULK_DATASETS,
@@ -330,12 +331,12 @@ def oecd(monkeypatch):
         name = next(n for n, a in BULK_DATASETS.items() if a == (flow_url, label))
         return files[name].url, files[name].release
 
-    def get_response_text(
+    def get_answer(
         url, headers, *, force_refresh, newer_than=None, only_if_cached=False
     ):
         """The SDMX API's answer to a content constraint request."""
         if only_if_cached:
-            return 504, "", False
+            return Answer(504, "", False, _T0)
         # Only the lookup's fallback, after a failed request, may read a cache.
         assert force_refresh or url in requests
         requests.append(url)
@@ -347,7 +348,7 @@ def oecd(monkeypatch):
         )
         status = constraint_status.get(dataflow_id, 200)
         if status != 200:
-            return status, "<error/>", False
+            return Answer(status, "<error/>", False, _T0)
         release = releases[dataflow_id]
         urn = "urn:sdmx:org.sdmx.infomodel.datastructure.Dataflow=OECD.DCD.FSD"
         constraint = {
@@ -364,7 +365,7 @@ def oecd(monkeypatch):
             ],
         }
         body = {"data": {"contentConstraints": [constraint]}}
-        return 200, json.dumps(body), False
+        return Answer(200, json.dumps(body), False, _T0)
 
     def ask_file_server(url, stamp):
         """The file at *url*, and the edge's copy if it has one."""
@@ -413,7 +414,7 @@ def oecd(monkeypatch):
             return BulkProbe(None)
         return BulkProbe((f.probe, "etag"), last_modified=f.last_modified)
 
-    monkeypatch.setattr(version_discovery, "get_response_text", get_response_text)
+    monkeypatch.setattr(version_discovery, "get_answer", get_answer)
     monkeypatch.setattr(refresher, "_resolve_bulk_file", resolve)
     monkeypatch.setattr(refresher, "_probe_bulk_file", probe)
     monkeypatch.setattr(refresher, "_stream_to_file", stream)

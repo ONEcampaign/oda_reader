@@ -32,9 +32,9 @@ from that copy. It never reads a bulk file remotely.
 Before a download, ODA Reader sends one single-byte request to read the file's version token
 (its `ETag`, or `Last-Modified` when no `ETag` is sent). It downloads the file only when it has
 no copy, when the token has changed, or when the copy is past its 90-day TTL. Otherwise it reads
-the copy it has. The request carries a stamp that changes every hour, so OECD's cache does not
-serve a copy of the file older than about an hour. A local copy that OECD last modified later than
-the file it offers stays for one day after its download, since the offered file can be that old copy.
+the copy it has. The request adds a `refresh` parameter that changes every hour, so OECD's cache does not
+serve a copy of the file older than about an hour. A cached copy with a later `Last-Modified` date than
+the file OECD offers stays for one day after its download, since the offer can be a copy about an hour old.
 `refresh=True` downloads in every case.
 
 OECD may change bulk file names, for example by adding a timestamp. ODA Reader does not hard-code
@@ -636,13 +636,17 @@ request), `version` (the host's token, when it could be read) and `cf_ray`.
 
 #### Register a file downloaded in a browser
 
-Open the address the message gives in a browser, let it save the file, then register it:
+Open the address the message gives in a browser, let it save the file, then run the call the
+message prints. It has this form:
 
 ```python
 import oda_reader
 
 oda_reader.register_bulk_file(
-    "~/Downloads/CRS.parquet", dataset="crs", url="<url from the error>"
+    "~/Downloads/CRS.parquet",
+    dataset="crs",
+    url="<url from the error>",
+    version="<version from the error>",
 )
 crs = oda_reader.bulk_download_crs()  # reads the registered copy
 ```

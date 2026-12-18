@@ -36,7 +36,7 @@ from typing import Any, cast
 
 from requests import RequestException, Response
 
-from oda_reader._http_primitives import UnconfirmedAnswerError, get_response_text
+from oda_reader._http_primitives import Answer, UnconfirmedAnswerError, get_answer
 
 logger = logging.getLogger(__name__)
 
@@ -72,9 +72,11 @@ class DataflowListing(DataflowStructure):
     Attributes:
         text: The SDMX-ML structure message the other attributes were read from.
             Its annotations list the current bulk files.
+        made_at: When the OECD made that answer.
     """
 
     text: str = field(default="", repr=False)
+    made_at: datetime | None = field(default=None, repr=False, compare=False)
 
 
 _CONSTRAINT_ACCEPT = "application/vnd.sdmx.structure+json;version=1.0"
@@ -162,10 +164,10 @@ def _loaded_version(
     return max(versions, key=_version_numbers), _utc(constraint.get("validFrom"))
 
 
-def _recency(loaded: tuple[str, datetime | None]) -> tuple[tuple[int, ...], datetime]:
-    """Return a sort key that puts a newer version, then a later load, last."""
-    version, loaded_at = loaded
-    return _version_numbers(version), loaded_at or datetime.min.replace(tzinfo=UTC)
+def _recency(dated: tuple[str, datetime | None]) -> tuple[tuple[int, ...], datetime]:
+    """Return a sort key that puts a newer version, then a later time, last."""
+    version, time = dated
+    return _version_numbers(version), time or datetime.min.replace(tzinfo=UTC)
 
 
 # What a failed request or an answer of another form raises.
@@ -182,7 +184,7 @@ _UNREADABLE = (
 def _read_latest[T](
     url: str,
     headers: dict[str, str],
-    parse: Callable[[int, str], T],
+    parse: Callable[[Answer], T],
     *,
     force_refresh: bool,
 ) -> tuple[list[T], Exception | None]:
@@ -191,8 +193,7 @@ def _read_latest[T](
     Args:
         url: The address.
         headers: Headers to send.
-        parse: Turns a status and a body into the result, or raises one of
-            `_UNREADABLE`.
+        parse: Turns an answer into the result, or raises one of `_UNREADABLE`.
         force_refresh: If True, read past the HTTP cache.
 
     Returns:
@@ -204,30 +205,28 @@ def _read_latest[T](
     problem: Exception | None = None
     try:
         try:
-            status, text, from_cache = get_response_text(
+            answer = get_answer(
                 url,
                 headers=headers,
                 force_refresh=force_refresh,
                 newer_than=datetime.now(UTC) - _HTTP_CACHE_DAY,
             )
-            if from_cache and status > 299:
+            if answer.from_cache and answer.status > 299:
                 # The OECD may have published it since the failure was cached.
-                status, text, _ = get_response_text(
-                    url, headers=headers, force_refresh=True
-                )
+                answer = get_answer(url, headers=headers, force_refresh=True)
         except UnconfirmedAnswerError as error:
             problem = error
-            status, text = 200, cast(Response, error.response).text
-        found.append(parse(status, text))
+            answer = Answer.of(cast(Response, error.response))
+        found.append(parse(answer))
     except _UNREADABLE as error:
         problem = error
 
     if problem is not None:
         with contextlib.suppress(*_UNREADABLE):
-            status, text, _ = get_response_text(
+            answer = get_answer(
                 url, headers=headers, force_refresh=False, only_if_cached=True
             )
-            found.append(parse(status, text))
+            found.append(parse(answer))
     return found, problem
 
 
@@ -280,12 +279,12 @@ def find_newest_constraint(
     def recency(constraint: dict[str, Any]) -> tuple[tuple[int, ...], datetime]:
         return _recency(_loaded_version(constraint, dataflow_id))
 
-    def parse(status_code: int, text: str) -> dict[str, Any]:
-        if status_code != 200:
-            raise ValueError(f"{url} answered HTTP {status_code}")
+    def parse(answer: Answer) -> dict[str, Any]:
+        if answer.status != 200:
+            raise ValueError(f"{url} answered HTTP {answer.status}")
         loaded = [
             constraint
-            for constraint in json.loads(text)["data"]["contentConstraints"]
+            for constraint in json.loads(answer.text)["data"]["contentConstraints"]
             if constraint.get("type") == "Actual"
             and _attached_versions(constraint, dataflow_id)
         ]
@@ -455,20 +454,20 @@ def _resolve(
 
 
 def _parse_metadata(
-    status_code: int, text: str, dataflow_id: str, version: str
+    answer: Answer, dataflow_id: str, version: str
 ) -> DataflowStructure:
     """Read the answer to a lookup of a dataflow *version*, or raise its error."""
-    if status_code == 404 and version != LATEST_PUBLISHED:
+    if answer.status == 404 and version != LATEST_PUBLISHED:
         raise ConnectionError(
             f"Dataflow '{dataflow_id}' has no version {version}. Omit "
             "dataflow_version to read the latest version."
         )
-    if status_code > 299:
+    if answer.status > 299:
         raise ConnectionError(
-            f"Metadata endpoint returned HTTP {status_code} for "
-            f"dataflow '{dataflow_id}' version {version}: {text[:200]}"
+            f"Metadata endpoint returned HTTP {answer.status} for "
+            f"dataflow '{dataflow_id}' version {version}: {answer.text[:200]}"
         )
-    return _parse_dataflow_structure(text, dataflow_id)
+    return _parse_dataflow_structure(answer.text, dataflow_id)
 
 
 def _read_structure(
@@ -476,13 +475,11 @@ def _read_structure(
 ) -> DataflowStructure:
     """Read an explicit *version* of a dataflow."""
     url = _build_metadata_url(dataflow_id, version)
-    status_code, text, from_cache = get_response_text(
-        url, headers={}, force_refresh=force_refresh
-    )
-    if from_cache and status_code > 299:
+    answer = get_answer(url, headers={}, force_refresh=force_refresh)
+    if answer.from_cache and answer.status > 299:
         # The OECD may have published the version since the failure was cached.
-        status_code, text, _ = get_response_text(url, headers={}, force_refresh=True)
-    return _parse_metadata(status_code, text, dataflow_id, version)
+        answer = get_answer(url, headers={}, force_refresh=True)
+    return _parse_metadata(answer, dataflow_id, version)
 
 
 def _read_listing(
@@ -491,17 +488,22 @@ def _read_listing(
     """Read the newest version published, and say if the OECD confirmed it.
 
     An unconfirmed result is logged. It is the newest of the OECD's answer,
-    *held*, which this process last resolved, and the HTTP cache's answer.
+    *held*, which this process last resolved, and the HTTP cache's answer. It has
+    the highest version, and of one version the answer the OECD made last.
 
     Raises:
         requests.RequestException, ConnectionError, ValueError: If the OECD's
             answer cannot be read and no earlier one is known.
     """
 
-    def parse(status_code: int, text: str) -> DataflowListing:
-        structure = _parse_metadata(status_code, text, dataflow_id, LATEST_PUBLISHED)
+    def parse(answer: Answer) -> DataflowListing:
+        structure = _parse_metadata(answer, dataflow_id, LATEST_PUBLISHED)
         return DataflowListing(
-            structure.dataflow_id, structure.version, structure.dimensions, text=text
+            structure.dataflow_id,
+            structure.version,
+            structure.dimensions,
+            text=answer.text,
+            made_at=answer.made_at,
         )
 
     found, problem = _read_latest(
@@ -513,11 +515,12 @@ def _read_listing(
     if problem is None:
         return found[0], True
     if held is not None:
-        # After an answer of the OECD's, which wins when it names the same version.
-        found.insert(1, held)
+        found.append(held)
     if not found:
         raise problem
-    newest = max(found, key=lambda listing: _version_numbers(listing.version))
+    newest = max(
+        found, key=lambda listing: _recency((listing.version, listing.made_at))
+    )
     logger.warning(
         f"Could not confirm the latest version of dataflow '{dataflow_id}': "
         f"{problem!r}. Until it is confirmed, the latest version is "

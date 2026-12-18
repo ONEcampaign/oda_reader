@@ -1,8 +1,8 @@
 """Refresh the R2 mirror of OECD bulk files behind bulk.developmentfinance.org.
 
 For each dataset in ``BULK_DATASETS`` the script first reads OECD's current
-release of the dataset from the SDMX API: the dataflow's "actual" content
-constraint, identified by its version, ``validFrom`` and observation count.
+release of the dataset from the SDMX API. The release is the dataflow's "actual"
+content constraint, identified by its version, ``validFrom`` and observation count.
 OECD changes that constraint when it publishes the dataset, about three times
 a year. ``find_newest_constraint`` asks for the constraint at an address the edge
 cache in front of the SDMX API holds no copy for, so a run also sees a new
@@ -11,7 +11,7 @@ When that answer may still be an old copy, the dataset fails.
 
 When the manifest records that the mirror's copy was confirmed for that
 release, the entry carries OECD's Last-Modified date, and the bucket holds
-the entry's object at its recorded size, the dataset is current: the script
+the entry's object at its recorded size, the dataset is current. The script
 stamps the entry's ``checked_at`` and sends no request to OECD's file server.
 ``oda_reader`` sets a cached copy's date against ``checked_at`` when the
 entry lacks Last-Modified, so an entry without it is probed, and an unchanged

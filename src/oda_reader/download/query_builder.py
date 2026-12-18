@@ -69,6 +69,11 @@ FORMAT: str = "csvfilewithlabels"
 _OPEN_END_YEAR = 2100
 
 
+def ends_on_a_date(end: int | str | None) -> bool:
+    """Return whether a query's *end* is given and is not a year."""
+    return bool(end) and not re.fullmatch(r"\d{4}", str(end))
+
+
 class QueryBuilder:
     """
     A builder class for constructing SDMX API queries for the OECD data.
@@ -245,7 +250,7 @@ class QueryBuilder:
             if (
                 data_loaded is not None
                 and self.base_url.startswith(DCD_PUBLIC_REST_HOST)
-                and (not end or re.fullmatch(r"\d{4}", str(end)))
+                and not ends_on_a_date(end)
             ):
                 time_of_day = data_loaded.astimezone(UTC).strftime("%H:%M:%S")
                 end = f"{end or _OPEN_END_YEAR}-12-31T{time_of_day}"

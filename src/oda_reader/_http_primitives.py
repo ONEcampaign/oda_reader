@@ -16,7 +16,7 @@ from collections import deque
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from importlib.metadata import version
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 from urllib.parse import urljoin, urlsplit
 
 import requests
@@ -162,8 +162,8 @@ def _get_bulk_stream_session() -> requests.Session:
 # ---------------------------------------------------------------------------
 
 # Edge caches in front of the OECD's servers answer by address, and can hold an
-# answer for 30 days. These two addresses keep their form when the answer
-# changes: the newest dataflow published, and the constraint that names the
+# answer for 30 days. Two addresses keep their form when the answer changes.
+# They name the newest dataflow published and the constraint that names the
 # version with data.
 _LATEST_STRUCTURE_URL = re.compile(
     r"/rest/(?:dataflow|contentconstraint)/OECD\.DCD\.FSD/[^/?]+"
@@ -171,11 +171,14 @@ _LATEST_STRUCTURE_URL = re.compile(
 )
 
 # The second id `_address_past_edge` adds.
-_STAMP_ID = re.compile(r"\+T\d{10}(?:\d{4})?(?=/latest)")
+_STAMP_ID = re.compile(r"\+T\d{10}(?P<to_the_second>\d{4})?(?=/latest)")
 
 # An address stamped with the hour is used for an hour, so an older answer means
 # the stamp no longer gets past the edge cache.
 _MAX_EDGE_AGE_SECONDS = 7200
+
+# The same for an address stamped with the second, which is used once.
+_MAX_EDGE_AGE_TO_THE_SECOND_SECONDS = 60
 
 
 class UnconfirmedAnswerError(requests.RequestException):
@@ -227,7 +230,7 @@ def _edge_age(response: requests.Response) -> int:
 
 
 def _made_at(response: requests.Response) -> datetime:
-    """When the OECD made an answer: the time it was received less its edge age."""
+    """When the OECD made an answer, which is the time received less its edge age."""
     received = getattr(response, "created_at", None) or datetime.now(UTC)
     return received - timedelta(seconds=_edge_age(response))
 
@@ -269,9 +272,15 @@ def _send_past_edge(
     Raises:
         UnconfirmedAnswerError: If the answer may be an old copy.
     """
-    url = _plain_address(address)
-    if url == address:
+    stamp = _STAMP_ID.search(address)
+    if stamp is None:
         return send(address)
+    url = _plain_address(address)
+    max_age = (
+        _MAX_EDGE_AGE_TO_THE_SECOND_SECONDS
+        if stamp["to_the_second"]
+        else _MAX_EDGE_AGE_SECONDS
+    )
 
     try:
         response = send(address)
@@ -288,7 +297,7 @@ def _send_past_edge(
                 f"the OECD answered HTTP {status} to the address that avoids its "
                 "edge cache, and the answer to the plain address can be 30 days old"
             )
-    elif response.status_code == 200 and _edge_age(response) > _MAX_EDGE_AGE_SECONDS:
+    elif response.status_code == 200 and _edge_age(response) > max_age:
         problem = (
             f"the OECD's edge cache answered with a copy {_edge_age(response)} "
             "seconds old"
@@ -506,15 +515,41 @@ def _get_response(
     return response, from_cache
 
 
-def get_response_text(
+class Answer(NamedTuple):
+    """An answer of the OECD's.
+
+    Attributes:
+        status: The HTTP status code.
+        text: The body.
+        from_cache: Whether it came from the HTTP cache.
+        made_at: When the OECD made it (`_made_at`).
+    """
+
+    status: int
+    text: str
+    from_cache: bool
+    made_at: datetime
+
+    @classmethod
+    def of(cls, response: requests.Response, *, from_cache: bool = False) -> "Answer":
+        """Read the answer from *response*."""
+        return cls(
+            cast(int, response.status_code),
+            response.text,
+            from_cache,
+            _made_at(response),
+        )
+
+
+def get_answer(
     url: str,
     headers: dict,
     *,
     force_refresh: bool = False,
     newer_than: datetime | None = None,
     only_if_cached: bool = False,
-) -> tuple[int, str, bool]:
-    """GET request returning status code, text content, and cache hit status.
+) -> Answer:
+    """GET request returning the answer and when the OECD made it.
 
     The answer comes from the HTTP cache when it holds one. Each request sent
     takes a slot of the global rate limiter. A request for the latest version of
@@ -537,7 +572,7 @@ def get_response_text(
             response, however old, or status 504 without one.
 
     Returns:
-        tuple[int, str, bool]: Status code, text content, and whether from cache.
+        Answer: The answer.
 
     Raises:
         UnconfirmedAnswerError: If the answer is older than *newer_than*, or
@@ -549,13 +584,33 @@ def get_response_text(
     if only_if_cached:
         cached = _read_cached(url, headers) if _CACHE_ENABLED else None
         if cached is None:
-            return 504, "", False
-        return cached.status_code, cached.text, True
+            return Answer(504, "", False, datetime.now(UTC))
+        return Answer.of(cached, from_cache=True)
 
     response, from_cache = _get_response(
         url, headers, force_refresh=force_refresh, newer_than=newer_than
     )
-    return cast(int, response.status_code), response.text, from_cache
+    return Answer.of(response, from_cache=from_cache)
+
+
+def get_response_text(
+    url: str,
+    headers: dict,
+    *,
+    force_refresh: bool = False,
+    newer_than: datetime | None = None,
+) -> tuple[int, str, bool]:
+    """GET request returning status code, text content, and cache hit status.
+
+    Arguments, caching and errors are those of `get_answer`.
+
+    Returns:
+        tuple[int, str, bool]: Status code, text content, and whether from cache.
+    """
+    answer = get_answer(
+        url, headers, force_refresh=force_refresh, newer_than=newer_than
+    )
+    return answer.status, answer.text, answer.from_cache
 
 
 def get_response_content(url: str, headers: dict) -> tuple[int, bytes, bool]:

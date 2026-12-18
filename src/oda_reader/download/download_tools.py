@@ -65,7 +65,7 @@ from oda_reader.download.mirror import (
     verify_mirror_copy,
     warn_if_mirror_lags,
 )
-from oda_reader.download.query_builder import QueryBuilder
+from oda_reader.download.query_builder import QueryBuilder, ends_on_a_date
 from oda_reader.download.version_discovery import (
     PUBLIC_REST_HOST,
     _version_numbers,
@@ -626,11 +626,12 @@ def download(
         )
     except UnconfirmedAnswerError as old_copy:
         is_current = False
-        advice = (
-            "Try again in two hours."
-            if sdmx_rest_host(dataflow_id) == PUBLIC_REST_HOST
-            else "Try again later, or end the query with a year, not a date."
-        )
+        if sdmx_rest_host(dataflow_id) == PUBLIC_REST_HOST:
+            advice = "Try again in two hours."
+        elif ends_on_a_date(end_year):
+            advice = "Try again later, or end the query with a year, not a date."
+        else:
+            advice = "Try again later."
         logger.warning(
             f"The OECD loaded new data for {dataflow_id} version {structure.version} "
             f"at {structure.data_loaded:%Y-%m-%d %H:%M} UTC, but its servers still "
@@ -927,6 +928,17 @@ def _address_past_edge(url: str, stamp: str) -> str:
 def _without_stamp(text: str, stamp: str) -> str:
     """Return *text* with the parameter `_address_past_edge` adds taken out."""
     return re.sub(rf"[?&]refresh={stamp}(?![\d&])", "", text) if stamp else text
+
+
+def _split_stamp(address: str) -> tuple[str, str]:
+    """Return the URL and the stamp `_address_past_edge` made *address* from.
+
+    The stamp is empty when *address* carries none.
+    """
+    match = re.search(r"[?&]refresh=(\d{10}(?:\d{4})?)$", address)
+    if match is None or urlsplit(address).hostname != _BULK_FILE_HOST:
+        return address, ""
+    return address[: match.start()], match[1]
 
 
 def _get_with_validated_redirects(
@@ -2403,9 +2415,9 @@ def register_bulk_file(
 
     Use this when OECD's Cloudflare front end challenges a bulk download
     (`BulkDownloadChallengeError`). Download the file in a browser from the
-    link the error prints, then register it. The entry is stored under the key a download of `url`
-    would use and never expires. Register soon after the browser download,
-    or pass the `version` the challenge error printed.
+    link the error prints, then run the call it prints, which passes the `url`
+    and `version` of that file. The entry is stored under the key a download of
+    `url` would use and never expires.
 
     With `dataset`, the matching bulk reader (for example `bulk_download_crs`
     for `"crs"`) reads the file with `offline=True` and no network request.
@@ -2422,13 +2434,17 @@ def register_bulk_file(
         dataset: One of the names in `BULK_DATASETS`: `"crs"`,
             `"crs-reduced"`, `"dac1"`, `"dac2a"`, `"dac2b"` or
             `"multisystem"`.
-        url: The URL the file was downloaded from. When omitted, it is
-            resolved from `dataset`'s dataflow annotation, which needs a
-            request to OECD's SDMX API.
+        url: The URL the file was downloaded from: the error's ``url``, or its
+            ``browser_url``, whose ``refresh`` parameter is left out of the
+            entry. When omitted, it is resolved from `dataset`'s dataflow
+            annotation, which needs a request to OECD's SDMX API.
         version: The file host's version token (ETag, else Last-Modified)
             for the downloaded file. `BulkDownloadChallengeError` prints it
             when the reader could read it. When omitted, the token is read
-            from the host now, and recorded as `None` if that fails.
+            now from the address in `url`, and recorded as `None` if that
+            fails. OECD's edge cache can hold different files at ``url`` and
+            ``browser_url``, so without a `version` pass the one the browser
+            opened.
 
     Returns:
         Path: The cached copy.
@@ -2442,7 +2458,12 @@ def register_bulk_file(
 
     Example:
         >>> import oda_reader
-        >>> oda_reader.register_bulk_file("~/Downloads/CRS.parquet", dataset="crs")
+        >>> oda_reader.register_bulk_file(
+        ...     "~/Downloads/CRS.parquet",
+        ...     dataset="crs",
+        ...     url="<url from the error>",
+        ...     version="<version from the error>",
+        ... )
         >>> crs = oda_reader.bulk_download_crs()
     """
     if dataset is None and url is None:
@@ -2455,14 +2476,15 @@ def register_bulk_file(
             raise ValueError(f"Unknown dataset {dataset!r}. Use one of {known}.")
         flow_url, label = BULK_DATASETS[dataset]
 
+    stamp = ""
     if url is not None:
-        url = _finalize_resolved_url(url)
+        url, stamp = _split_stamp(_finalize_resolved_url(url))
     else:
         assert flow_url is not None and label is not None
         url = _resolve_bulk_file_url(flow_url, label)
 
     if version is None:
-        version = _fetch_revalidation_token(url)
+        version = _fetch_revalidation_token(url, stamp=stamp)
 
     key = _bulk_cache_key(url)
     extension = Path(urlsplit(url).path).suffix or ".zip"
@@ -2660,15 +2682,15 @@ def _describe_bulk_download_error(error: BulkDownloadHTTPError) -> str:
     return f"HTTP {error.status_code}"
 
 
-def _fetch_revalidation_token(url: str) -> str | None:
-    """Return the version token the host gives at *url* itself, or `None`.
+def _fetch_revalidation_token(url: str, *, stamp: str = "") -> str | None:
+    """Return the version token the host gives at *url* with *stamp*, or `None`.
 
-    `register_bulk_file` records it for a file downloaded from *url* in a
+    `register_bulk_file` records it for a file downloaded from that address in a
     browser. The edge cache may have answered the browser with an older file, so
     the token must come from the same address. A reader then finds OECD's newer
-    token and downloads the new file.
+    token and downloads the new file. An empty *stamp* asks for *url* itself.
     """
-    return _probe_bulk_file(url, stamp="").token
+    return _probe_bulk_file(url, stamp=stamp).token
 
 
 def _response_validator(

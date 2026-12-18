@@ -188,6 +188,19 @@ def _constraint(*versions: str) -> str:
     return json.dumps(payload)
 
 
+def _patch_answers(mocker):
+    """Patch the requests. The mock returns ``(status, text, from_cache)``."""
+    get = mocker.Mock()
+    mocker.patch.object(
+        version_discovery,
+        "get_answer",
+        lambda *args, **kwargs: _http_primitives.Answer(
+            *get(*args, **kwargs), made_at=datetime.now(UTC)
+        ),
+    )
+    return get
+
+
 @pytest.fixture()
 def mock_http(mocker, monkeypatch):
     """Patch the HTTP layer of version_discovery and start from a fresh process.
@@ -199,7 +212,7 @@ def mock_http(mocker, monkeypatch):
     )
     monkeypatch.setattr(version_discovery, "_structure_cache", {})
     monkeypatch.setattr(version_discovery, "_bypass_http_cache_until_resolved", False)
-    get = mocker.patch("oda_reader.download.version_discovery.get_response_text")
+    get = _patch_answers(mocker)
     get.return_value = (200, _fixture("structure_dac1_latest.xml"), False)
     return get
 
@@ -332,7 +345,7 @@ class TestDataVersion:
         monkeypatch.setattr(
             version_discovery, "_bypass_http_cache_until_resolved", False
         )
-        return mocker.patch("oda_reader.download.version_discovery.get_response_text")
+        return _patch_answers(mocker)
 
     def test_passes_over_a_version_without_data(self, http):
         """DAC1 `latest` is 1.8, but its constraint says 1.5 holds the data."""

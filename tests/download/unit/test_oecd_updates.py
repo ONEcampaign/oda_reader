@@ -47,6 +47,7 @@ class FakeOecd(requests.adapters.BaseAdapter):
         loaded_at: When that data was loaded.
         value: The one value a data query returns.
         constraint_error: The status of the constraint lookup, if it fails.
+        bulk_file: The name of DAC1's bulk file, after its version.
         stamp_error: The status of every stamped request, if the OECD stops
             leaving out unknown ids.
         edge: The body the edge cache holds for each URL.
@@ -65,6 +66,7 @@ class FakeOecd(requests.adapters.BaseAdapter):
         self.loaded_at = datetime.now(UTC) - timedelta(days=30, hours=1)
         self.value = 1
         self.constraint_error: int | None = None
+        self.bulk_file = ""
         self.stamp_error: int | None = None
         self.edge: dict[str, str] = {}
         self.edge_age: int | None = None
@@ -141,7 +143,9 @@ class FakeOecd(requests.adapters.BaseAdapter):
             text = (_FIXTURES_DIR / name).read_text()
             return 200, text.replace(
                 f'{attributes}"{its_version}"', f'{attributes}"{version}"'
-            ).replace(f"{FILES}Table1_Data.zip", f"{FILES}{version}.zip")
+            ).replace(
+                f"{FILES}Table1_Data.zip", f"{FILES}{version}{self.bulk_file}.zip"
+            )
         return 200, (
             '<root xmlns:common="c"><common:Annotation><common:AnnotationText '
             f'xml:lang="en">{BULK_LABEL}|{FILES}{version}.zip'
@@ -245,8 +249,10 @@ def test_data_replaced_under_the_same_version_is_read(oecd, pinned, dataflow_id,
 @pytest.mark.parametrize(
     ("dataflow_id", "end", "advice"),
     [
-        (DAC1, None, "Try again in two hours"),
-        (CRS, "2023-06-30", "end the query with a year"),
+        (DAC1, None, "Try again in two hours."),
+        (CRS, "2023-06-30", "Try again later, or end the query with a year"),
+        (CRS, 2023, "Try again later."),
+        (CRS, None, "Try again later."),
     ],
 )
 def test_old_copy_of_the_data_is_returned_but_not_stored(
@@ -519,15 +525,47 @@ def test_old_plain_answer_does_not_replace_the_one_cached(oecd):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(("age", "confirmed"), [(7200, True), (7201, False)])
-def test_old_answer_to_a_stamped_address_is_unconfirmed(oecd, age, confirmed):
+@pytest.mark.parametrize(
+    ("refresh", "age", "confirmed"),
+    [(False, 7200, True), (False, 7201, False), (True, 60, True), (True, 7000, False)],
+)
+def test_old_answer_to_a_stamped_address_is_unconfirmed(oecd, refresh, age, confirmed):
+    """The address of a refresh is used once, that of other lookups for an hour."""
     oecd.edge_age = age
 
-    lookup = find_newest_constraint(CRS)
+    lookup = find_newest_constraint(CRS, force_refresh=refresh)
 
     assert lookup.confirmed is confirmed
     assert lookup.constraint["version"] == "1.7"
     assert len(oecd.requests) == 1
+
+    assert find_newest_constraint(CRS).confirmed is (confirmed or refresh)
+    assert len(oecd.requests) == (1 if confirmed else 2), "a confirmed one is cached"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("known_to", ["process", "http cache"])
+@pytest.mark.parametrize(
+    ("held", "answered"),
+    [(("new", 0), ("old", 3 * 86400)), (("old", 3000), ("new", 1000))],
+    ids=["held-is-newer", "answer-is-newer"],
+)
+def test_unconfirmed_listing_of_the_same_version_is_ranked_by_age(
+    oecd, monkeypatch, known_to, held, answered
+):
+    """The OECD can list another bulk file without a new version."""
+    if known_to == "process":
+        _disable_http_cache(oecd, monkeypatch)
+    oecd.bulk_file, oecd.edge_age = held
+    read_latest_listing(DAC1)
+    if known_to == "http cache":
+        version_discovery._structure_cache.clear()
+
+    oecd.stamp_error = 404
+    oecd.bulk_file, oecd.edge_age = answered
+
+    listing = read_latest_listing(DAC1, refresh=True)
+    assert f"{listing.version}new.zip" in listing.text
 
 
 @pytest.mark.unit
@@ -621,7 +659,7 @@ def test_cached_answer_for_other_headers_or_expired_is_requested(oecd):
     """Each request takes a slot, as the `oecd` fixture checks."""
     url = "https://sdmx.oecd.org/public/rest/data/x"
     gzip, plain = {"Accept-Encoding": "gzip"}, {"Accept-Encoding": "identity"}
-    get = _http_primitives.get_response_text
+    get = _http_primitives.get_answer
     get(url, gzip)
     assert get(url, plain, only_if_cached=True)[0] == 504
     assert len(oecd.requests) == 1

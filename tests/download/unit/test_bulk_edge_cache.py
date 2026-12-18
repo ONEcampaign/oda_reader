@@ -204,13 +204,20 @@ def test_records_errors_and_logs_name_the_plain_address(host, caplog):
 
 
 @pytest.mark.unit
-def test_challenge_links_to_the_file_its_token_names(host, tmp_path):
-    """The edge still holds the old file at the plain address."""
+@pytest.mark.parametrize("refresh", [False, True])
+@pytest.mark.parametrize("pass_version", [False, True])
+def test_challenge_links_to_the_file_its_token_names(
+    host, tmp_path, refresh, pass_version
+):
+    """The edge still holds the old file at the plain address.
+
+    Registered from the address the browser opened, the file is the one kept.
+    """
     host.edge[CRS_URL] = 1
     host.release = 2
     host.refuse_downloads = True
     with pytest.raises(BulkDownloadChallengeError) as refused:
-        oda_reader.bulk_download_crs()
+        _scan(refresh=refresh)
     error = refused.value
     assert f"Open {error.browser_url} in a browser" in str(error)
     assert f"url='{CRS_URL}', version='etag-2'" in str(error)
@@ -219,6 +226,19 @@ def test_challenge_links_to_the_file_its_token_names(host, tmp_path):
     browser_file = tmp_path / "CRS.parquet"
     _stream_to_file(error.browser_url, {}, browser_file, stamp="")
     assert len(pd.read_parquet(browser_file)) == 2
+
+    oda_reader.register_bulk_file(
+        browser_file,
+        dataset="crs",
+        url=error.browser_url,
+        version=error.version if pass_version else None,
+    )
+    [record] = bulk_cache_manager().list_records()
+    assert (record["url"], record["version"]) == (CRS_URL, "etag-2")
+    assert record["key"] == download_tools._bulk_cache_key(CRS_URL)
+    host.requests.clear()
+    assert _scan() == 2
+    assert len(host.requests) == 1, "the probe alone"
 
 
 @pytest.mark.unit
