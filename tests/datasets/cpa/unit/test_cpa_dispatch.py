@@ -1,5 +1,6 @@
 """Unit tests for CPA dispatch wiring (offline, no network)."""
 
+import zipfile
 from math import nan
 
 import pandas as pd
@@ -167,4 +168,30 @@ class TestDownloadCpaFile:
         reader.return_value = _cpa_rows(usd_per_million=usd_per_million)
 
         with pytest.raises(ValueError):
+            cpa_module.download_cpa_file(2023)
+
+    @pytest.mark.parametrize(
+        "records",
+        [
+            ["extra|1|2|2||", "extra|2|3|1|2|"],
+            ["1|2|2||", "2|extra|3|1|2|"],
+            ["1|2|2||", "2|3|1|2"],
+        ],
+        ids=["every record wider", "one record wider", "one record narrower"],
+    )
+    def test_a_record_without_the_fields_of_the_header_is_refused(
+        self, mocker, tmp_path, records
+    ):
+        payload = tmp_path / "cpa.zip"
+        header = "OECD_ID|USD_Extended|Tied|Untied|Partially"
+        with zipfile.ZipFile(payload, "w") as archive:
+            archive.writestr("CPA.txt", "\n".join([header, *records]) + "\n")
+        mocker.patch.object(
+            cpa_module,
+            "_resolve_and_probe_bulk_file",
+            return_value=("https://x/a.zip", _REFUSED),
+        )
+        mocker.patch.object(dt, "_ensure_cached_bulk_file", return_value=(payload, {}))
+
+        with pytest.raises(pd.errors.ParserError):
             cpa_module.download_cpa_file(2023)

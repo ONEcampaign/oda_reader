@@ -240,6 +240,13 @@ class TestDownload:
         fetch.assert_not_called()
 
 
+def _zip_of(text: str) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("data.txt", text)
+    return buffer.getvalue()
+
+
 @pytest.mark.unit
 class TestDetectDelimiter:
     """Test delimiter detection for CSV/txt files."""
@@ -444,6 +451,29 @@ class TestFileTypeAutoDetection:
         assert saved_files[0].suffix == ".parquet"
         df = pd.read_parquet(saved_files[0])
         assert len(df) == 2
+
+    @pytest.mark.parametrize("mode", ["frame", "iterator", "save"])
+    def test_records_wider_than_the_header_are_refused(self, tmp_path, mode):
+        """pandas would take the first field as the index and shift the rest."""
+        content = _zip_of("id|value\nextra|1|10\nextra|2|20\n")
+
+        with pytest.raises(pd.errors.ParserError):
+            list(
+                _save_or_return_parquet_files_from_content(
+                    content,
+                    save_to_path=tmp_path / "out" if mode == "save" else None,
+                    as_iterator=mode == "iterator",
+                )
+            )
+
+    def test_short_records_are_read_unless_the_width_is_fixed(self):
+        """The CRS 2024 file has a few, and CPA files are read with a fixed width."""
+        content = _zip_of("id|value|note\n1|10|a\n2|20\n")
+
+        (df,) = _save_or_return_parquet_files_from_content(content)
+        assert df["value"].tolist() == [10, 20]
+        with pytest.raises(pd.errors.ParserError):
+            _save_or_return_parquet_files_from_content(content, fixed_width=True)
 
     def test_raises_on_empty_zip(self):
         """Test that ValueError is raised when zip has no valid files."""

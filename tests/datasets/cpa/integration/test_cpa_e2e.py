@@ -32,7 +32,11 @@ class TestCPAIntegration:
         assert "OBS_VALUE" in df.columns
 
     def test_cpa_file_matches_the_api(self):
-        """One donor's 2023 disbursements to one recipient agree, in millions."""
+        """Each 2023 activity of one donor in one recipient agrees, in millions.
+
+        The 2023 file is one the OECD has published with extra delimiters, which
+        put activity IDs under other columns and left some totals unchanged.
+        """
         api = download_cpa(
             start_year=2023,
             end_year=2023,
@@ -44,9 +48,14 @@ class TestCPAIntegration:
 
         api_rows = api.query("FLOW_TYPE == 'D' and PRICE_BASE == 'V'")
         file_rows = file.query("DEDonorCode == 'IRL' and DERecipientCode == 'MWI'")
-        assert file_rows["USD_Extended"].sum() == pytest.approx(
-            api_rows["OBS_VALUE"].sum(), rel=1e-3
-        )
+        api_totals = api_rows.groupby(api_rows["OECD_ID"].astype(str))[
+            "OBS_VALUE"
+        ].sum()
+        file_totals = file_rows.groupby(file_rows["OECD_ID"].astype(str))[
+            "USD_Extended"
+        ].sum()
+        assert api_totals.sum() > 0
+        assert file_totals.to_dict() == pytest.approx(api_totals.to_dict(), abs=1e-5)
 
     @pytest.mark.slow
     def test_cpa_processed_query(self):

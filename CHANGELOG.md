@@ -5,7 +5,11 @@
 - **Adds `download_cpa_file(year)`, which downloads the OECD's Country Programmable Aid file for
   one year, from 2010 on.** The API that `download_cpa()` reads holds 2022 to 2024. The OECD publishes
   the files in thousands of dollars, and the reader converts them to millions, the unit of the API
-  and the CRS files. Closes #39.
+  and the CRS files. A file with a record of more or fewer fields than its header is refused, since
+  the OECD has published such files and their columns cannot be trusted. Closes #39.
+
+- **A yearly CRS or zipped CSV bulk file whose records are wider than its header is refused.** pandas
+  took the first field as the index and moved every other value one column to the left.
 
 - **Downloads read the newest dataflow version that has data.** The OECD publishes a new dataflow
   version before it loads the version's data, and until then a query for it answers 404. The

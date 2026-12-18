@@ -93,6 +93,9 @@ def download_cpa_file(
     Raises:
         RuntimeError: If the OECD lists no CPA file for `year`.
         ValueError: If the file's USD columns are in an unknown unit.
+        pandas.errors.ParserError: If a record does not have the number of fields
+            the header names. The OECD has published CPA files with extra delimiters
+            inside their records, which move the later fields to the wrong columns.
 
     """
 
@@ -107,6 +110,7 @@ def download_cpa_file(
             flow_url=CPA_FLOW_URL,
             label=label,
             probe=probe,
+            fixed_width=True,
         )
     )
 
