@@ -4,13 +4,16 @@ from copy import deepcopy
 from datetime import datetime
 from io import StringIO
 from pathlib import Path
+from typing import cast
 
 import pandas as pd
+import requests
 
 from oda_reader import _http_primitives
 from oda_reader._http_primitives import (
     API_RATE_LIMITER,
     RateLimiter,
+    UnconfirmedAnswerError,
     _get_http_session,
 )
 from oda_reader._http_primitives import (
@@ -161,35 +164,46 @@ def get_data_from_api(
     Args:
         url: The URL of the API endpoint.
         compressed: Whether the data is fetched compressed. Strongly recommended.
-        newer_than: If given, a response cached before this time is fetched again.
+        newer_than: If given, an answer the OECD made before this time is not
+            taken from the HTTP cache, stored in it, or returned.
 
     Returns:
         str: The response text from the API.
 
     Raises:
+        UnconfirmedAnswerError: If the OECD's edge cache still answers with data
+            from before *newer_than*. Its ``response`` holds that data.
         ConnectionError: If the API returns a non-2xx status. The message says
             when no data matches the filters, or when the dataflow version in
             the URL does not exist.
     """
     headers = {"Accept-Encoding": "gzip"} if compressed else {}
 
-    status_code, response, from_cache = _get_response_text(
-        url, headers=headers, newer_than=newer_than
-    )
+    def get(
+        url: str, *, force_refresh: bool = False
+    ) -> tuple[int, str, bool, UnconfirmedAnswerError | None]:
+        try:
+            answer = _get_response_text(
+                url, headers=headers, force_refresh=force_refresh, newer_than=newer_than
+            )
+        except UnconfirmedAnswerError as error:
+            old = cast(requests.Response, error.response)
+            return cast(int, old.status_code), old.text, False, error
+        return *answer, None
+
+    status_code, response, from_cache, old_copy = get(url)
 
     if (status_code == 500) and (response.find("not set to") > 0):
         url = url.replace("public", "dcd-public")
-        status_code, response, from_cache = _get_response_text(
-            url, headers=headers, newer_than=newer_than
-        )
+        status_code, response, from_cache, old_copy = get(url)
 
     # Versions up to 1.17.0 cached this answer, so the data may be there by now.
     if from_cache and _http_primitives.NO_DATA_LOADED in response[:2000]:
-        status_code, response, _ = _get_response_text(
-            url, headers=headers, force_refresh=True
-        )
+        status_code, response, _, old_copy = get(url, force_refresh=True)
 
     if status_code <= 299:
+        if old_copy is not None:
+            raise old_copy
         return response
 
     _logger.error(f"Error {status_code}: {response}")
@@ -211,6 +225,19 @@ def get_data_from_api(
     raise ConnectionError(f"Error {status_code}: {response}")
 
 
+def _csv_to_df(text: str, read_csv_options: dict) -> pd.DataFrame:
+    """Read the CSV text of an API response."""
+    data = text_to_stringio(text)
+    try:
+        d_ = deepcopy(data)
+        return pd.read_csv(d_, **read_csv_options)
+    except ValueError:
+        read_csv_options["dtype"]["CHANNEL"] = "string[pyarrow]"
+        read_csv_options["dtype"]["MODALITY"] = "string[pyarrow]"
+        read_csv_options["dtype"]["MD_DIM"] = "string[pyarrow]"
+        return pd.read_csv(data, **read_csv_options)
+
+
 def api_response_to_df(
     url: str,
     read_csv_options: dict | None = None,
@@ -224,12 +251,14 @@ def api_response_to_df(
         url (str): The URL of the API endpoint.
         read_csv_options (dict): Options to pass to `pd.read_csv`.
         compressed (bool): Whether the data is fetched compressed. Strongly recommended.
-        newer_than (datetime): If given, a response cached before this time is
-            fetched again. A read that is not compressed is never cached.
+        newer_than (datetime): As in `get_data_from_api`. A read that is not
+            compressed is never cached, and ignores it.
 
     Returns:
         pd.DataFrame: The data as a DataFrame.
 
+    Raises:
+        UnconfirmedAnswerError: As in `get_data_from_api`.
     """
     # Set default options for read_csv
     if read_csv_options is None:
@@ -241,16 +270,4 @@ def api_response_to_df(
 
     # Fetch the data from the API with compression headers
     response = get_data_from_api(url=url, compressed=compressed, newer_than=newer_than)
-
-    # Convert the content to stringIO
-    data = text_to_stringio(response)
-
-    # Return the data as a DataFrame
-    try:
-        d_ = deepcopy(data)
-        return pd.read_csv(d_, **read_csv_options)
-    except ValueError:
-        read_csv_options["dtype"]["CHANNEL"] = "string[pyarrow]"
-        read_csv_options["dtype"]["MODALITY"] = "string[pyarrow]"
-        read_csv_options["dtype"]["MD_DIM"] = "string[pyarrow]"
-        return pd.read_csv(data, **read_csv_options)
+    return _csv_to_df(response, read_csv_options)

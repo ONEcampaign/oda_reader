@@ -69,7 +69,8 @@ class FakeNet:
     when set. `probe_failure`, when set, is the HTTP status or exception OECD
     answers the ranged version probe with instead. The mirror serves
     `manifest` and the bodies in `objects`, keyed by URL, and answers anything
-    else with a 404.
+    else with a 404. `requested` holds each URL without the stamp that gets
+    past OECD's edge cache.
     """
 
     def __init__(self, mocker) -> None:
@@ -134,7 +135,8 @@ class FakeNet:
         self.objects[url] = body if served is None else served
         return url
 
-    def _get(self, url, headers=None, **_kwargs):
+    def _get(self, address, headers=None, **_kwargs):
+        url = address.partition("?refresh=")[0]
         self.requested.append(url)
         if url == _OECD_URL and "Range" in (headers or {}):
             if isinstance(self.probe_failure, Exception):
@@ -686,7 +688,7 @@ class TestOecdEdgeLagsTheCache:
         net.oecd_last_modified = _OCT
         net.requested.clear()
 
-    @pytest.mark.parametrize("days_ago", [0, 29])
+    @pytest.mark.parametrize("days_ago", [0, 0.9])
     def test_reader_keeps_the_newer_copy_without_a_download(
         self, net, mocker, days_ago
     ):
@@ -704,8 +706,8 @@ class TestOecdEdgeLagsTheCache:
     @pytest.mark.parametrize("last_modified", [_OCT, None], ids=["dated", "undated"])
     @pytest.mark.parametrize(
         "record",
-        [{"days_ago": 31}, {"days_ago": 0, "downloaded_at": "not a date"}],
-        ids=["31-days", "unreadable-download-date"],
+        [{"days_ago": 1.1}, {"days_ago": 0, "downloaded_at": "not a date"}],
+        ids=["over-a-day", "unreadable-download-date"],
     )
     def test_older_file_replaces_the_copy_once_the_edge_must_have_expired(
         self, net, record, last_modified
@@ -720,7 +722,7 @@ class TestOecdEdgeLagsTheCache:
 
     def test_older_download_is_discarded_once_per_token(self, net):
         """The public resolver hands the reader a token and no date."""
-        _rewrite_records(days_ago=20)
+        _rewrite_records(days_ago=0.8)
         [before] = bulk_cache_manager().list_records()
 
         for _ in range(2):
@@ -729,7 +731,7 @@ class TestOecdEdgeLagsTheCache:
         assert net.requested == [_OECD_URL]  # one download
         [record] = bulk_cache_manager().list_records()
         assert (record["version"], record["release"]) == (_MIRROR_TOKEN, "v20261006")
-        # Discarding the download does not restart the 30 days.
+        # Discarding the download does not restart the day.
         assert record["downloaded_at"] == before["downloaded_at"]
 
         net.oecd_token, net.oecd_body = '"oecd-3"', _parquet(4)

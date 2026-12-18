@@ -95,6 +95,9 @@ class BulkDownloadChallengeError(BulkDownloadHTTPError):
             read just before the download, when the probe succeeded.
             Registering with it lets later online reads keep the file until
             OECD republishes.
+        browser_url: The address to open in a browser. It is ``url``, or with
+            ``version`` the address that token was read from, which has a
+            ``refresh`` parameter to get past the host's edge cache.
     """
 
     def __init__(
@@ -110,6 +113,7 @@ class BulkDownloadChallengeError(BulkDownloadHTTPError):
         self.cf_ray = cf_ray
         self.dataset = dataset
         self.version = version
+        self.browser_url = url
         super().__init__(status_code=status_code, url=url, body=body)
 
     @property
@@ -133,7 +137,7 @@ class BulkDownloadChallengeError(BulkDownloadHTTPError):
         )
         return (
             f"Cloudflare presented an interactive challenge for {self.url}. "
-            f"Open that URL in a browser to download {self.filename}, then "
+            f"Open {self.browser_url} in a browser to download {self.filename}, then "
             "register the file so oda-reader reads it from the cache:\n\n"
             f"    import oda_reader\n    {call}\n\n{ray_hint}"
         )

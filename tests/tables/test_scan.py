@@ -246,7 +246,7 @@ class FakeHost:
         )
         return self.urls[dataset], self.label_releases.get(dataset)
 
-    def _probe(self, url):
+    def _probe(self, url, *, stamp):
         dataset = self._dataset(url)
         if dataset in self.challenged:
             return BulkProbe(None, refused=True)
@@ -254,6 +254,7 @@ class FakeHost:
         return BulkProbe(
             None if token is None else (token, "etag"),
             last_modified=self.last_modified,
+            stamp=stamp,
         )
 
     def _download(self, url, headers, path, validate=None, verify=None, **_kwargs):

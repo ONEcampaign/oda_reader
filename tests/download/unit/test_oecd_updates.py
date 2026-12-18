@@ -13,13 +13,16 @@ from pathlib import Path
 
 import pytest
 import requests
+import requests_cache
 from urllib3 import HTTPResponse
 
 from oda_reader import _http_primitives
 from oda_reader._cache.dataframe import DataFrameCache
 from oda_reader.download import download_tools, version_discovery
 from oda_reader.download.version_discovery import (
+    discover_latest_version,
     find_newest_constraint,
+    read_latest_listing,
     resolve_dataflow,
 )
 
@@ -35,7 +38,8 @@ class FakeOecd(requests.adapters.BaseAdapter):
     """The OECD's answers for DAC1 and CRS, which share the state below.
 
     CRS is on the ``dcd-public`` host, behind an edge cache that repeats its
-    first 200 answer to a URL. It stores no other status.
+    first 200 answer to a URL. It stores no other status. The OECD leaves out of
+    an answer an id it does not have, such as the stamp of a ``latest`` request.
 
     Attributes:
         published: The versions with metadata, oldest first.
@@ -43,8 +47,11 @@ class FakeOecd(requests.adapters.BaseAdapter):
         loaded_at: When that data was loaded.
         value: The one value a data query returns.
         constraint_error: The status of the constraint lookup, if it fails.
-        constraint_error_at: The version whose lookup fails, or ``None`` for all.
+        stamp_error: The status of every stamped request, if the OECD stops
+            leaving out unknown ids.
         edge: The body the edge cache holds for each URL.
+        edge_age: The ``Age`` of every answer, if set.
+        now: The time the stamps are made from, a second later for each.
         requests: The URL of each request received, by the edge or the OECD.
         received: The number of those requests, which tests do not reset.
         slots: The number of rate limiter slots taken.
@@ -54,17 +61,28 @@ class FakeOecd(requests.adapters.BaseAdapter):
         super().__init__()
         self.published = ["1.7"]
         self.loaded = ["1.7"]
-        self.loaded_at = datetime.now(UTC) - timedelta(days=30)
+        # At another time of day than a load that a test makes now.
+        self.loaded_at = datetime.now(UTC) - timedelta(days=30, hours=1)
         self.value = 1
         self.constraint_error: int | None = None
-        self.constraint_error_at: str | None = None
+        self.stamp_error: int | None = None
         self.edge: dict[str, str] = {}
+        self.edge_age: int | None = None
+        self.now = datetime(2026, 12, 18, 12, tzinfo=UTC)
         self.requests: list[str] = []
         self.received = 0
         self.slots = 0
 
     def take_slot(self) -> None:
         self.slots += 1
+
+    def tick(self) -> datetime:
+        self.now += timedelta(seconds=1)
+        return self.now
+
+    def hold_at_edge(self, url: str) -> None:
+        """Put the current answer to *url* in the edge cache."""
+        _status, self.edge[url] = self._answer(url)
 
     @property
     def data_requests(self) -> int:
@@ -91,7 +109,8 @@ class FakeOecd(requests.adapters.BaseAdapter):
                 self.edge[request.url] = body
         raw = HTTPResponse(
             body=io.BytesIO(body.encode()),
-            headers={"Vary": "Accept-Encoding"},
+            headers={"Vary": "Accept-Encoding"}
+            | ({} if self.edge_age is None else {"Age": str(self.edge_age)}),
             status=status,
             preload_content=False,
         )
@@ -101,6 +120,8 @@ class FakeOecd(requests.adapters.BaseAdapter):
         pass
 
     def _answer(self, url: str) -> tuple[int, str]:
+        if self.stamp_error and "+T" in url:
+            return self.stamp_error, "No Results Found"
         if "/data/" in url:
             return 200, f"DONOR,OBS_VALUE\nUSA,{self.value}\n"
         dataflow_id = CRS if CRS in url else DAC1
@@ -117,9 +138,10 @@ class FakeOecd(requests.adapters.BaseAdapter):
                 else ("structure_dac1_latest.xml", "1.8")
             )
             attributes = f'id="{dataflow_id}" agencyID="OECD.DCD.FSD" version='
-            return 200, (_FIXTURES_DIR / name).read_text().replace(
+            text = (_FIXTURES_DIR / name).read_text()
+            return 200, text.replace(
                 f'{attributes}"{its_version}"', f'{attributes}"{version}"'
-            )
+            ).replace(f"{FILES}Table1_Data.zip", f"{FILES}{version}.zip")
         return 200, (
             '<root xmlns:common="c"><common:Annotation><common:AnnotationText '
             f'xml:lang="en">{BULK_LABEL}|{FILES}{version}.zip'
@@ -127,7 +149,7 @@ class FakeOecd(requests.adapters.BaseAdapter):
         )
 
     def _answer_constraint(self, dataflow_id: str, version: str) -> tuple[int, str]:
-        if self.constraint_error and self.constraint_error_at in (None, version):
+        if self.constraint_error:
             return self.constraint_error, "No Results Found"
         version = self.loaded[-1] if version == "latest" else version
         if version not in self.loaded:
@@ -150,6 +172,7 @@ def oecd(temp_cache_dir, monkeypatch):
     monkeypatch.setattr(_http_primitives, "_CACHE_ENABLED", True)
     adapter = FakeOecd()
     monkeypatch.setattr(_http_primitives.API_RATE_LIMITER, "wait", adapter.take_slot)
+    monkeypatch.setattr(_http_primitives, "_utc_now", adapter.tick)
     _http_primitives._get_http_session().mount("https://", adapter)
     cache = DataFrameCache(temp_cache_dir / "dataframes")
     monkeypatch.setattr(download_tools, "dataframe_cache", lambda: cache)
@@ -164,20 +187,27 @@ def _disable_http_cache(oecd: FakeOecd, monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.setattr(_http_primitives, "_CACHE_ENABLED", False)
 
 
-def _read(dataflow_version: str | None = None) -> int:
-    """The one value of a DAC1 query."""
+def _read(
+    dataflow_version: str | None = None,
+    *,
+    dataflow_id: str = DAC1,
+    end: int | str | None = None,
+) -> int:
+    """The one value of a query."""
     df = download_tools.download(
-        version="dac1",
-        dataflow_id=DAC1,
+        version="crs" if dataflow_id == CRS else "dac1",
+        dataflow_id=dataflow_id,
         dataflow_version=dataflow_version,
+        end_year=end,
         pre_process=False,
         dotstat_codes=False,
     )
     return df["OBS_VALUE"].item()
 
 
-def _a_day_later() -> None:
+def _a_day_later(oecd: FakeOecd) -> None:
     """Age the lookups of the version with data by a day, in both caches."""
+    oecd.now += timedelta(days=1)
     version_discovery._structure_cache.clear()
     cache = _http_primitives._get_http_session().cache
     for key, response in list(cache.responses.items()):
@@ -189,15 +219,86 @@ def _a_day_later() -> None:
 
 @pytest.mark.unit
 @pytest.mark.parametrize("pinned", [None, "1.7"])
-def test_data_replaced_under_the_same_version_is_read(oecd, pinned):
-    """Data the OECD replaces under one version is read again after a day."""
-    assert _read(dataflow_version=pinned) == 1
+@pytest.mark.parametrize(
+    ("dataflow_id", "end"), [(DAC1, None), (CRS, None), (CRS, 2023)]
+)
+def test_data_replaced_under_the_same_version_is_read(oecd, pinned, dataflow_id, end):
+    """Data the OECD replaces under one version is read again after a day.
+
+    The edge cache in front of CRS still holds the old answer.
+    """
+
+    def read() -> int:
+        return _read(dataflow_version=pinned, dataflow_id=dataflow_id, end=end)
+
+    assert read() == 1
 
     oecd.value, oecd.loaded_at = 2, datetime.now(UTC)
-    assert _read(dataflow_version=pinned) == 1, "the load is looked up once a day"
+    assert read() == 1, "the load is looked up once a day"
 
-    _a_day_later()
-    assert _read(dataflow_version=pinned) == 2
+    _a_day_later(oecd)
+    assert read() == 2
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("http_cache", [True, False])
+@pytest.mark.parametrize(
+    ("dataflow_id", "end", "advice"),
+    [
+        (DAC1, None, "Try again in two hours"),
+        (CRS, "2023-06-30", "end the query with a year"),
+    ],
+)
+def test_old_copy_of_the_data_is_returned_but_not_stored(
+    oecd, monkeypatch, caplog, http_cache, dataflow_id, end, advice
+):
+    if not http_cache:
+        _disable_http_cache(oecd, monkeypatch)
+    oecd.loaded_at = datetime.now(UTC) - timedelta(hours=1)
+    oecd.edge_age = 7000
+
+    assert _read(dataflow_id=dataflow_id, end=end) == 1
+    assert "answer this query with data from before then" in caplog.text
+    assert advice in caplog.text
+    assert not list(download_tools.dataframe_cache().cache_dir.glob("*.parquet"))
+    stored = _http_primitives._get_http_session().cache.responses.values()
+    assert not any("/data/" in response.url for response in stored)
+
+    caplog.clear()
+    oecd.value, oecd.edge_age = 2, None
+    oecd.edge.clear()
+    assert _read(dataflow_id=dataflow_id, end=end) == 2
+    assert "data from before then" not in caplog.text
+
+
+@pytest.mark.unit
+def test_cached_data_the_edge_held_since_before_the_load_is_read_again(oecd):
+    """It was received after the load, so the time it was stored hides its age."""
+    oecd.edge_age = 7000
+    assert _read() == 1
+
+    oecd.value, oecd.loaded_at = 2, datetime.now(UTC) - timedelta(hours=1)
+    oecd.edge_age = None
+    _a_day_later(oecd)
+
+    assert _read() == 2
+
+
+@pytest.mark.unit
+def test_old_copy_does_not_replace_newer_data_that_expired(oecd, caplog):
+    oecd.value, oecd.loaded_at = 2, datetime.now(UTC) - timedelta(hours=1)
+    _read()
+    download_tools.dataframe_cache().clear()
+    cache = _http_primitives._get_http_session().cache
+    for key, response in list(cache.responses.items()):
+        if "/data/" in response.url:
+            response.expires = datetime.now(UTC)
+            cache.responses[key] = response
+    oecd.value, oecd.edge_age = 1, 7000
+
+    assert _read() == 2
+    assert oecd.data_requests == 2
+    assert "data from before then" not in caplog.text
 
 
 @pytest.mark.unit
@@ -213,12 +314,13 @@ def test_failed_lookup_keeps_the_last_answer_for_five_minutes(
     if cleared:
         version_discovery.clear_version_cache()
     else:
-        _a_day_later()
+        _a_day_later(oecd)
 
     oecd.constraint_error = 500
     oecd.requests.clear()
     assert _read() == 1
     assert oecd.constraints_asked == ["latest"], "a failure is not asked again at once"
+    assert not any("/dataflow/" in url for url in oecd.requests), "nor is its structure"
     assert "version 1.7, the last one known to have data" in caplog.text
 
     oecd.constraint_error = None
@@ -237,12 +339,19 @@ def test_missing_constraint_is_not_cached(oecd):
 
 
 @pytest.mark.unit
-def test_data_that_has_not_changed_is_read_from_the_cache(oecd):
+@pytest.mark.parametrize("age", [None, 3000])
+def test_data_that_has_not_changed_is_read_from_the_cache(oecd, caplog, age):
+    """An answer without ``Age`` was made when it was received."""
+    oecd.loaded_at = datetime.now(UTC) - timedelta(hours=1)
+    oecd.edge_age = age
     _read()
-    _a_day_later()
+    _a_day_later(oecd)
+    _read()
+    download_tools.dataframe_cache().clear()
     _read()
 
     assert oecd.data_requests == 1
+    assert "data from before then" not in caplog.text
 
 
 @pytest.mark.unit
@@ -271,7 +380,7 @@ def test_version_asked_for_before_it_was_published(oecd):
         resolve_dataflow(DAC1, "1.8")
 
     oecd.published, oecd.loaded = ["1.7", "1.8"], ["1.7", "1.8"]
-    _a_day_later()
+    _a_day_later(oecd)
 
     assert resolve_dataflow(DAC1).version == "1.8"
 
@@ -286,127 +395,225 @@ def test_published_version_without_data_lists_the_bulk_files(oecd):
         download_tools.DAC1_FLOW_URL, BULK_LABEL
     )
     assert url == f"{FILES}1.8.zip"
+    # The structure of 1.7, then the newest listing, whose text names the file.
+    assert sum("/dataflow/" in request for request in oecd.requests) == 2
+
+
+_CRS_REST = "https://sdmx.oecd.org/dcd-public/rest/"
+CRS_CONSTRAINT = f"{_CRS_REST}contentconstraint/OECD.DCD.FSD/CR_A_{CRS}/latest"
+CRS_LISTING = f"{_CRS_REST}dataflow/OECD.DCD.FSD/{CRS}/latest?references=datastructure"
+
+
+def _constraint_version() -> str:
+    lookup = find_newest_constraint(CRS)
+    assert lookup.confirmed
+    return lookup.constraint["version"]
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    ("published", "loaded"),
+    ("url", "lookup"),
     [
-        pytest.param(["1.7", "1.8"], ["1.7", "1.8"], id="next-minor"),
-        pytest.param(["1.7", "1.8", "1.9"], ["1.7", "1.9"], id="one-skipped"),
-        pytest.param(["1.7", "2.0"], ["1.7", "2.0"], id="next-major"),
-        pytest.param(
-            ["1.7", "1.8", "1.9", "1.10"], ["1.7", "1.8", "1.9", "1.10"], id="1.10"
-        ),
-        pytest.param(["1.7", "1.8", "1.9"], ["1.7", "1.8"], id="last-without-data"),
+        (CRS_CONSTRAINT, _constraint_version),
+        (CRS_LISTING, lambda: discover_latest_version(CRS)),
     ],
 )
-def test_version_loaded_behind_the_edge_cache_is_found(oecd, published, loaded):
-    """The edge still answers `latest` with the version it first served."""
-    assert resolve_dataflow(CRS).version == "1.7"
-    oecd.published, oecd.loaded = published, loaded
+def test_release_behind_an_old_edge_copy_is_found_with_one_request(oecd, url, lookup):
+    oecd.hold_at_edge(url)
+    oecd.published = oecd.loaded = ["1.7", "1.8"]
 
-    assert resolve_dataflow(CRS, refresh=True).version == loaded[-1]
-    assert "(1.7)" in oecd.edge[next(u for u in oecd.edge if "CR_A_" in u)]
+    assert lookup() == "1.8"
+    assert len(oecd.requests) == 1
 
 
 @pytest.mark.unit
-def test_search_is_repeated_once_a_day_across_processes(oecd, caplog):
-    """Within the day a new process needs no answer from the OECD."""
+def test_refresh_gets_past_the_copy_users_share_for_an_hour(oecd):
+    """The stamp of a refresh is its own, that of other lookups the hour's."""
+    assert _constraint_version() == "1.7"
+    oecd.published = oecd.loaded = ["1.7", "1.8"]
+
+    _http_primitives._get_http_session().cache.clear()
+    assert _constraint_version() == "1.7"
+    assert resolve_dataflow(CRS, refresh=True).version == "1.8"
+
+    oecd.published = oecd.loaded = ["1.7", "1.8", "1.9"]
+    assert resolve_dataflow(CRS, refresh=True).version == "1.9"
+
+
+@pytest.mark.unit
+def test_lookup_is_repeated_once_a_day_across_processes(oecd, caplog):
+    """Within the day a new process needs no answer, though the stamp changes."""
     resolve_dataflow(CRS)
+    discover_latest_version(CRS)
     oecd.published = oecd.loaded = ["1.7", "1.8"]
     version_discovery._structure_cache.clear()
+    oecd.now += timedelta(hours=1)
     oecd.requests.clear()
-    oecd.constraint_error = 500
 
     assert resolve_dataflow(CRS).version == "1.7"
+    assert discover_latest_version(CRS) == "1.7"
     assert oecd.requests == []
-    assert "Could not read" not in caplog.text
+    assert "Could not confirm" not in caplog.text
 
-    _a_day_later()
-    oecd.constraint_error = None
+    _a_day_later(oecd)
     assert resolve_dataflow(CRS).version == "1.8"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("age", "requests_sent"), [(0, 0), (30 * 86400, 1)])
+def test_entry_stored_under_the_plain_address(oecd, monkeypatch, age, requests_sent):
+    """Versions up to 1.18.1 stored such entries, some of them old edge copies."""
+    cache = _http_primitives._get_http_session().cache
+    earlier = requests_cache.CachedSession(backend=cache, expire_after=86400)
+    earlier.mount("https://", oecd)
+    oecd.edge_age = age
+    _http_primitives.API_RATE_LIMITER.wait()
+    # Both sessions share the cache, whose settings hold the key function.
+    with monkeypatch.context() as patch:
+        patch.setattr(cache._settings, "key_fn", None)
+        earlier.get(
+            CRS_CONSTRAINT, headers={"Accept": version_discovery._CONSTRAINT_ACCEPT}
+        )
+    oecd.requests.clear()
+    oecd.edge_age = None
+
+    assert find_newest_constraint(CRS).confirmed
+    assert len(oecd.requests) == requests_sent
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("http_cache", [True, False])
+@pytest.mark.parametrize("status", [400, 404])
+def test_refused_stamp_falls_back_to_the_plain_address(
+    oecd, monkeypatch, caplog, status, http_cache
+):
+    if not http_cache:
+        _disable_http_cache(oecd, monkeypatch)
+    oecd.stamp_error = status
+
+    lookup = find_newest_constraint(CRS)
+    assert lookup.constraint["version"] == "1.7"
+    assert not lookup.confirmed
+    assert [("+T" in url) for url in oecd.requests] == [True, False]
+
+    assert resolve_dataflow(CRS).version == "1.7"
+    assert discover_latest_version(CRS) == "1.7"
+    assert caplog.text.count(f"answered HTTP {status} to the address") == 2
+    assert "+T" not in caplog.text
+
+
+@pytest.mark.unit
+def test_old_plain_answer_does_not_replace_the_one_cached(oecd):
+    """A later process still knows 1.8, which the edge's old copy lacks."""
+    for url in (CRS_CONSTRAINT, CRS_LISTING):
+        oecd.hold_at_edge(url)
+    oecd.published = oecd.loaded = ["1.7", "1.8"]
+    resolve_dataflow(CRS)
+    discover_latest_version(CRS)
+    oecd.stamp_error = 404
+
+    for _process in range(2):
+        _a_day_later(oecd)
+        assert resolve_dataflow(CRS).version == "1.8"
+        assert discover_latest_version(CRS, refresh=True) == "1.8"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("age", "confirmed"), [(7200, True), (7201, False)])
+def test_old_answer_to_a_stamped_address_is_unconfirmed(oecd, age, confirmed):
+    oecd.edge_age = age
+
+    lookup = find_newest_constraint(CRS)
+
+    assert lookup.confirmed is confirmed
+    assert lookup.constraint["version"] == "1.7"
+    assert len(oecd.requests) == 1
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize("http_cache", [True, False])
 @pytest.mark.parametrize("status", [429, 504])
-def test_search_cut_short_is_repeated_after_five_minutes(
+def test_refused_lookup_keeps_the_last_version_for_five_minutes(
     oecd, mocker, monkeypatch, caplog, status, http_cache
 ):
-    """The newest version found stands, unconfirmed, with or without a cache."""
+    """With or without an HTTP cache, one request is sent."""
     clock = mocker.patch.object(version_discovery, "monotonic", return_value=0.0)
     if not http_cache:
         _disable_http_cache(oecd, monkeypatch)
     resolve_dataflow(CRS)
 
-    oecd.published = oecd.loaded = ["1.7", "1.8", "1.9"]
-    oecd.constraint_error, oecd.constraint_error_at = status, "1.9"
-    assert resolve_dataflow(CRS, refresh=True).version == "1.8"
+    oecd.published = oecd.loaded = ["1.7", "1.8"]
+    oecd.constraint_error = status
+    oecd.requests.clear()
+    assert resolve_dataflow(CRS, refresh=True).version == "1.7"
+    assert len(oecd.requests) == 1
     assert f"HTTP {status}" in caplog.text
 
     oecd.constraint_error = None
     clock.return_value = 299.0
-    assert resolve_dataflow(CRS).version == "1.8"
+    assert resolve_dataflow(CRS).version == "1.7"
     clock.return_value = 301.0
-    assert resolve_dataflow(CRS).version == "1.9"
+    assert resolve_dataflow(CRS).version == "1.8"
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    ("dataflow_id", "error", "error_at"), [(CRS, 429, "1.8"), (DAC1, 404, "latest")]
-)
+@pytest.mark.parametrize("known_to", ["process", "http cache"])
+def test_refused_listing_keeps_the_last_one_for_five_minutes(
+    oecd, mocker, monkeypatch, caplog, known_to
+):
+    """The listing comes with its text, which names the bulk files."""
+    clock = mocker.patch.object(version_discovery, "monotonic", return_value=0.0)
+    if known_to == "process":
+        _disable_http_cache(oecd, monkeypatch)
+    known = read_latest_listing(CRS)
+    assert CRS in known.text
+    if known_to == "http cache":
+        version_discovery._structure_cache.clear()
+    oecd.requests.clear()
+    oecd.stamp_error = 429
+
+    assert read_latest_listing(CRS, refresh=True) == known
+    assert len(oecd.requests) == 1
+    assert "HTTP 429" in caplog.text
+
+    oecd.stamp_error, oecd.published = None, ["1.7", "1.8"]
+    clock.return_value = 301.0
+    assert read_latest_listing(CRS).version == "1.8"
+
+
+@pytest.mark.unit
+def test_transport_error_names_the_plain_address(oecd, monkeypatch):
+    def time_out(request, **_kwargs):
+        oecd.received += 1
+        raise requests.ConnectTimeout(f"timed out: {request.url}")
+
+    monkeypatch.setattr(oecd, "send", time_out)
+
+    assert CRS_CONSTRAINT in find_newest_constraint(CRS).problem
+
+
+@pytest.mark.unit
 def test_failed_lookup_keeps_the_version_this_process_holds(
-    oecd, mocker, monkeypatch, caplog, dataflow_id, error, error_at
+    oecd, mocker, monkeypatch, caplog
 ):
     """Without an HTTP cache, only the process knows that 1.8 has data.
 
-    For CRS the edge still says 1.7. For DAC1 the newest version published is
-    1.9, which has no data.
+    The newest version published is 1.9, which has no data.
     """
     clock = mocker.patch.object(version_discovery, "monotonic", return_value=0.0)
     _disable_http_cache(oecd, monkeypatch)
-    resolve_dataflow(CRS)
     oecd.published, oecd.loaded = ["1.7", "1.8", "1.9"], ["1.7", "1.8"]
-    held = resolve_dataflow(dataflow_id, refresh=True)
+    held = resolve_dataflow(DAC1)
     assert held.version == "1.8"
 
-    clock.return_value = 86400.0
-    oecd.constraint_error, oecd.constraint_error_at = error, error_at
-    oecd.edge = {u: body for u, body in oecd.edge.items() if u.endswith("/latest")}
-    assert resolve_dataflow(dataflow_id) == held
+    clock.return_value = 3600.0
+    oecd.constraint_error = 404
+    assert resolve_dataflow(DAC1) == held
     assert "version 1.8, the last one known to have data" in caplog.text
 
     oecd.constraint_error, oecd.loaded = None, ["1.7", "1.8", "1.9"]
-    clock.return_value = 86701.0
-    assert resolve_dataflow(dataflow_id).version == "1.9"
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("expired", [True, False])
-def test_forced_lookup_does_not_trust_cached_404s(oecd, expired):
-    """A step that fails leaves the search unconfirmed, whatever the cache says."""
-    resolve_dataflow(CRS)
-    if expired:
-        _a_day_later()
-    oecd.constraint_error, oecd.constraint_error_at = 500, "1.8"
-
-    lookup = find_newest_constraint(CRS, force_refresh=True)
-
-    assert not lookup.confirmed
-    assert lookup.constraint["version"] == "1.7"
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("version", "steps"),
-    [("2", ["2.1", "2.2", "3.0"]), ("1.8.1", ["1.9", "1.10", "2.0"])],
-)
-def test_version_without_exactly_two_parts_is_searched_from(oecd, version, steps):
-    oecd.loaded = [version]
-
-    assert find_newest_constraint(CRS).confirmed
-    assert oecd.constraints_asked == ["latest", *steps]
+    clock.return_value = 3901.0
+    assert resolve_dataflow(DAC1).version == "1.9"
 
 
 @pytest.mark.unit
@@ -427,43 +634,3 @@ def test_cached_answer_for_other_headers_or_expired_is_requested(oecd):
         cache.responses[key] = response
     get(url, gzip)
     assert len(oecd.requests) == 3
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("edge_holds_latest", [True, False])
-def test_outage_keeps_the_newest_version_known(oecd, caplog, edge_holds_latest):
-    """1.9 was found by the search alone. `latest` says 1.7, or nothing."""
-    resolve_dataflow(CRS)
-    oecd.published = oecd.loaded = ["1.7", "1.9"]
-    assert resolve_dataflow(CRS, refresh=True).version == "1.9"
-
-    _a_day_later()
-    oecd.constraint_error = 500
-    oecd.edge = {
-        url: body
-        for url, body in oecd.edge.items()
-        if edge_holds_latest and url.endswith("/latest")
-    }
-
-    assert resolve_dataflow(CRS).version == "1.9"
-    assert "version 1.9, the last one known to have data" in caplog.text
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("dataflow_id", "pinned", "asked"),
-    [
-        (DAC1, None, ["latest"]),
-        (CRS, None, ["latest", "1.8", "1.9", "1.10", "2.0"]),
-        (CRS, "1.8", ["latest", "1.8"]),
-        (CRS, "1.7", ["latest"]),
-    ],
-)
-def test_constraints_a_lookup_asks_for(oecd, dataflow_id, pinned, asked):
-    """An explicit version asks for its own date alone."""
-    resolve_dataflow(dataflow_id)
-    oecd.published = oecd.loaded = ["1.7", "1.8"]
-    oecd.requests.clear()
-
-    assert resolve_dataflow(dataflow_id, pinned, refresh=True).data_loaded
-    assert oecd.constraints_asked == asked

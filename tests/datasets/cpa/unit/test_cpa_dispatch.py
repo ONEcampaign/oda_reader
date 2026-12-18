@@ -9,7 +9,7 @@ import pytest
 import oda_reader.cpa as cpa_module
 import oda_reader.download.download_tools as dt
 from oda_reader import get_available_filters
-from oda_reader.download.version_discovery import DataflowStructure
+from oda_reader.download.version_discovery import DataflowListing, DataflowStructure
 from oda_reader.schemas.schema_tools import read_schema_translation
 
 
@@ -107,10 +107,11 @@ def _cpa_rows(*, usd_per_million: float) -> pd.DataFrame:
 
 @pytest.fixture()
 def cpa_file(mocker):
-    """Serve a CPA file in thousands, and return the patched annotation and reader."""
-    mocker.patch.object(dt, "discover_latest_version", return_value="1.6")
-    annotations = mocker.patch.object(
-        dt, "_get_response_text", return_value=(200, _CPA_PAGE, False)
+    """Serve a CPA file in thousands, and return the patched listing and reader."""
+    listing = mocker.patch.object(
+        dt,
+        "read_latest_listing",
+        return_value=DataflowListing("DSD_CPA@DF_CRS_CPA", "1.6", (), text=_CPA_PAGE),
     )
     mocker.patch.object(dt, "_probe_bulk_file", return_value=_REFUSED)
     reader = mocker.patch.object(
@@ -118,20 +119,17 @@ def cpa_file(mocker):
         "_bulk_download_parquet",
         return_value=_cpa_rows(usd_per_million=1000),
     )
-    return annotations, reader
+    return listing, reader
 
 
 @pytest.mark.unit
 class TestDownloadCpaFile:
-    def test_reads_the_year_from_the_host_that_serves_the_data(self, cpa_file):
-        annotations, reader = cpa_file
+    def test_reads_the_year_from_the_newest_cpa_listing(self, cpa_file):
+        listing, reader = cpa_file
 
         cpa_module.download_cpa_file(2023, use_raw_cache=False)
 
-        assert annotations.call_args.args[0] == (
-            "https://sdmx.oecd.org/dcd-public/rest/dataflow/OECD.DCD.FSD"
-            "/DSD_CPA@DF_CRS_CPA/1.6"
-        )
+        assert listing.call_args.args == ("DSD_CPA@DF_CRS_CPA",)
         assert reader.call_args.kwargs["url"].endswith("/CrsCPA%202023%20data.zip")
         assert reader.call_args.kwargs["use_raw_cache"] is False
         assert reader.call_args.kwargs["probe"].refused

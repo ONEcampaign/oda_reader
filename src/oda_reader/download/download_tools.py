@@ -34,9 +34,15 @@ from oda_reader._cache.manager import (
     bulk_cache_manager,
     offers_older_file,
 )
-from oda_reader._http_primitives import DEFAULT_HEADERS, _get_bulk_stream_session
+from oda_reader._http_primitives import (
+    DEFAULT_HEADERS,
+    UnconfirmedAnswerError,
+    _get_bulk_stream_session,
+    edge_stamp,
+)
 from oda_reader.common import (
     API_RATE_LIMITER,
+    _csv_to_df,
     _get_response_content,
     _get_response_text,
     _reject_url_save_path,
@@ -61,9 +67,11 @@ from oda_reader.download.mirror import (
 )
 from oda_reader.download.query_builder import QueryBuilder
 from oda_reader.download.version_discovery import (
+    PUBLIC_REST_HOST,
     _version_numbers,
-    discover_latest_version,
+    read_latest_listing,
     resolve_dataflow,
+    sdmx_rest_host,
 )
 from oda_reader.exceptions import (
     BulkDownloadChallengeError,
@@ -144,6 +152,12 @@ _ALLOWED_URL_HOST_SUFFIXES = (".oecd.org",)
 # `_validate_allowed_host` ever seeing the new target. `_stream_to_file`
 # follows redirects itself instead, capped here, re-validating every hop.
 _MAX_REDIRECT_HOPS = 5
+
+# The host of OECD's bulk files. A file keeps its address when OECD replaces it,
+# and the edge cache in front of the host answers by address, so it can serve the
+# old file for days. The host ignores a query parameter it does not know, and the
+# edge cache holds no copy for a new one (`_address_past_edge`).
+_BULK_FILE_HOST = "webfs-dcd.oecd.org"
 
 # Error responses are streamed. Keep diagnostic previews bounded so the server
 # cannot make the error path buffer an arbitrarily large response body.
@@ -498,6 +512,9 @@ def download(
     """
     Download the data from the API.
 
+    When the OECD's servers still answer with data from before its last load, that
+    data is returned with a warning and is not cached, so the next call asks again.
+
     Args:
         version (str): The version of the data to download.
         dataflow_id (str): The dataflow id of the data to download.
@@ -580,7 +597,9 @@ def download(
         qb.set_filter(filter_str)
 
     # Get the url
-    url = qb.set_time_period(start=start_year, end=end_year).build_query()
+    url = qb.set_time_period(
+        start=start_year, end=end_year, data_loaded=structure.data_loaded
+    ).build_query()
 
     # Check DataFrame cache first. The key includes the preprocessing params and
     # when the OECD loaded the data, so data it replaces under the same version
@@ -600,9 +619,26 @@ def download(
         return cached_df
 
     # Cache miss - fetch from API (HTTP layer may still cache)
-    df = api_response_to_df(
-        url=url, read_csv_options=df_options, newer_than=structure.data_loaded
-    )
+    is_current = True
+    try:
+        df = api_response_to_df(
+            url=url, read_csv_options=df_options, newer_than=structure.data_loaded
+        )
+    except UnconfirmedAnswerError as old_copy:
+        is_current = False
+        advice = (
+            "Try again in two hours."
+            if sdmx_rest_host(dataflow_id) == PUBLIC_REST_HOST
+            else "Try again later, or end the query with a year, not a date."
+        )
+        logger.warning(
+            f"The OECD loaded new data for {dataflow_id} version {structure.version} "
+            f"at {structure.data_loaded:%Y-%m-%d %H:%M} UTC, but its servers still "
+            "answer this query with data from before then. That older data is "
+            f"returned and not cached. {advice}"
+        )
+        response = typing.cast(requests.Response, old_copy.response)
+        df = _csv_to_df(response.text, df_options)
 
     # Preprocess the data
     if pre_process:
@@ -611,6 +647,9 @@ def download(
             df = convert_func(df)
     elif dotstat_codes:
         raise ValueError("Cannot convert to dotstat codes without preprocessing.")
+
+    if not is_current:
+        return df
 
     # Cache the processed DataFrame
     df_cache.set(
@@ -871,6 +910,25 @@ def _save_or_return_excel_files_from_content(
         return df
 
 
+def _address_past_edge(url: str, stamp: str) -> str:
+    """Return the address to request for *url*, with *stamp* if it is a bulk file's.
+
+    The stamp goes in a ``refresh`` parameter. A URL on another host is returned
+    unchanged, as is any URL when *stamp* is empty.
+    """
+    parts = urlsplit(url)
+    if not stamp or parts.hostname != _BULK_FILE_HOST:
+        return url
+    refresh = f"refresh={stamp}"
+    query = f"{parts.query}&{refresh}" if parts.query else refresh
+    return urlunsplit(parts._replace(query=query))
+
+
+def _without_stamp(text: str, stamp: str) -> str:
+    """Return *text* with the parameter `_address_past_edge` adds taken out."""
+    return re.sub(rf"[?&]refresh={stamp}(?![\d&])", "", text) if stamp else text
+
+
 def _get_with_validated_redirects(
     session: requests.Session,
     url: str,
@@ -879,6 +937,7 @@ def _get_with_validated_redirects(
     timeout: tuple[int, int],
     validate: typing.Callable[[str], None] = _validate_allowed_host,
     rate_limit: bool = True,
+    stamp: str = "",
 ) -> requests.Response:
     """Stream-GET *url*, following redirects manually and re-validating each hop.
 
@@ -904,6 +963,8 @@ def _get_with_validated_redirects(
             OECD allowlist, `_validate_allowed_host`.
         rate_limit: Whether extra hops wait on `API_RATE_LIMITER`, which
             paces requests to OECD. A request to another host passes False.
+        stamp: Added to the address of every hop on OECD's bulk-file host, to
+            get past its edge cache. Errors name the address without it.
 
     Returns:
         requests.Response: The terminal (non-redirect) response, still open
@@ -918,9 +979,17 @@ def _get_with_validated_redirects(
         if hop > 0 and rate_limit:
             API_RATE_LIMITER.wait()
         validate(url)
-        response = session.get(
-            url, headers=headers, stream=True, timeout=timeout, allow_redirects=False
-        )
+        try:
+            response = session.get(
+                _address_past_edge(url, stamp),
+                headers=headers,
+                stream=True,
+                timeout=timeout,
+                allow_redirects=False,
+            )
+        except requests.RequestException as error:
+            error.args = (_without_stamp(str(error), stamp),)
+            raise
         if not (300 <= response.status_code < 400):
             return response
 
@@ -938,7 +1007,7 @@ def _get_with_validated_redirects(
                 url=url,
                 body=f"Exceeded {_MAX_REDIRECT_HOPS} redirect hops.",
             )
-        url = urljoin(url, location)
+        url = _without_stamp(urljoin(url, location), stamp)
 
     raise AssertionError("unreachable: loop above always returns or raises")
 
@@ -1101,6 +1170,7 @@ def _stream_to_file(
     validate: typing.Callable[[str], None] = _validate_allowed_host,
     rate_limit: bool = True,
     verify: typing.Callable[[int, str], None] | None = None,
+    stamp: str | None = None,
 ) -> Delivery | None:
     """Stream a URL to the given file path and return the response's validator.
 
@@ -1134,6 +1204,11 @@ def _stream_to_file(
     while the bytes are written. What it raises propagates and is not
     retried.
 
+    *stamp* is added to the address of a file on OECD's bulk-file host, so that
+    its edge cache cannot answer with a file OECD has replaced. It defaults to
+    the hour (`edge_stamp`). An empty one asks for *url* itself. Logs and errors
+    name *url*.
+
     Returns:
         A `Delivery` with the ``_response_validator`` of the response whose
         bytes were kept and that response's Last-Modified header, so a cache
@@ -1142,6 +1217,7 @@ def _stream_to_file(
     """
     request_headers = {**DEFAULT_HEADERS, **headers}
     session = _get_bulk_stream_session()
+    stamp = edge_stamp() if stamp is None else stamp
     max_attempts = len(_STREAM_RETRY_BACKOFF_SECONDS) + 1
 
     for attempt in range(1, max_attempts + 1):
@@ -1160,6 +1236,7 @@ def _stream_to_file(
                 timeout=(10, 60),
                 validate=validate,
                 rate_limit=rate_limit,
+                stamp=stamp,
             ) as r:
                 response_error = _classify_bulk_download_response(r, url=url)
                 if response_error is not None:
@@ -1482,12 +1559,16 @@ class BulkProbe:
             resolved from, as `_resolve_and_probe_bulk_file` read it, or
             None. Used only to warn when the bulk-file mirror's copy is of
             an older release (`warn_if_mirror_lags`).
+        stamp: The stamp on the address the probe asked for. The download asks
+            for the same one, so both see the same file. None when there was no
+            probe, and the download then uses the hour.
     """
 
     validator: tuple[str, TokenKind] | None
     refused: bool = False
     last_modified: str | None = None
     label_release: str | None = None
+    stamp: str | None = None
 
     @property
     def token(self) -> str | None:
@@ -1686,10 +1767,12 @@ def _bulk_download_parquet(
         base = mirror_base_url()
         try:
             fetched_path, fetched = _write_to_tempfile(
-                lambda path: _fetch_bulk_file(target_url, path, base=base)
+                lambda path: _fetch_bulk_file(
+                    target_url, path, base=base, stamp=target_probe.stamp
+                )
             )
         except BulkDownloadChallengeError as e:
-            _complete_challenge_error(e, flow_url, label, target_version)
+            _complete_challenge_error(e, flow_url, label, target_probe)
             raise
         if (
             isinstance(fetched, Delivery)
@@ -1743,15 +1826,20 @@ def _complete_challenge_error(
     error: BulkDownloadChallengeError,
     flow_url: str | None,
     label: str | None,
-    version: str | None,
+    probe: BulkProbe,
 ) -> None:
-    """Complete the `register_bulk_file` call a challenge error prints.
+    """Complete the link and the `register_bulk_file` call a challenge error prints.
 
     The dataset lets offline reads find the file, and the version token lets
-    online reads keep it until OECD republishes.
+    online reads keep it until OECD republishes. With a token, the link is the
+    address the token came from. The edge cache could answer the plain one with
+    an older file, which would then be registered under the newer token. Without
+    a token, `register_bulk_file` asks the plain address for one.
     """
     error.dataset = _bulk_dataset_name(flow_url, label)
-    error.version = version
+    error.version = probe.token
+    if probe.token is not None:
+        error.browser_url = _address_past_edge(error.url, probe.stamp or edge_stamp())
 
 
 def _ensure_cached_bulk_file(
@@ -1786,15 +1874,16 @@ def _ensure_cached_bulk_file(
 
     A probe that fails for any other reason leaves the mirror alone.
 
-    The edge cache of OECD's file host can answer with a file OECD has since
-    replaced, after the mirror delivered the new one. Unless *refresh* is
-    True, a cached copy stays for 30 days after its download while the probe
+    The edge cache of OECD's file host can answer with a file up to an hour
+    old, after the mirror or a refresh delivered a newer one. Unless *refresh*
+    is True, a cached copy stays for a day after its download while the probe
     or the download offers an older file (`offers_older_file`).
 
     Args:
         url: The resolved bulk-file URL.
         probe: The version probe of *url*. Its token, if any, is the
-            version the cache is checked against.
+            version the cache is checked against, and its stamp is the one
+            the download uses.
         flow_url: The dataflow URL *url* was resolved from.
         label: The annotation label *url* was resolved from.
         manager: The bulk cache to use.
@@ -1810,8 +1899,8 @@ def _ensure_cached_bulk_file(
     Raises:
         BulkDownloadHTTPError: OECD's refusal, when the mirror cannot serve
             the file, with a note saying why (see `_fetch_bulk_file`). A
-            `BulkDownloadChallengeError` has ``dataset`` and ``version``
-            filled in. Nothing is cached then.
+            `BulkDownloadChallengeError` has ``dataset``, ``version`` and
+            ``browser_url`` filled in. Nothing is cached then.
         BulkPayloadCorruptError: If the downloaded payload fails validation.
         ValueError: If ``ODA_READER_BULK_MIRROR`` is not ``off`` or an https
             base URL.
@@ -1844,6 +1933,7 @@ def _ensure_cached_bulk_file(
             cache=(manager, key),
             release=release,
             refresh=refresh,
+            stamp=probe.stamp,
         ),
         version=version,
         last_modified=probe.last_modified,
@@ -1858,7 +1948,7 @@ def _ensure_cached_bulk_file(
     try:
         path, record = manager.ensure_record(entry, refresh=refresh)
     except BulkDownloadChallengeError as e:
-        _complete_challenge_error(e, flow_url, label, announced)
+        _complete_challenge_error(e, flow_url, label, probe)
         raise
     # Only bytes the mirror delivered can lag OECD. Bytes OECD delivered
     # despite its refused probe are its own, whatever their token.
@@ -1890,6 +1980,7 @@ def _fetch_bulk_file(
     cache: tuple[CacheManager, str] | None = None,
     release: str | None = None,
     refresh: bool = False,
+    stamp: str | None = None,
 ) -> Delivery | Kept | None:
     """Stream bulk file *url* into *path*, from the mirror if OECD refuses it.
 
@@ -1927,6 +2018,7 @@ def _fetch_bulk_file(
             release. It names the bytes only when they carry *announced*,
             the token OECD's probe confirmed.
         refresh: If True, take OECD's bytes whatever their date.
+        stamp: The stamp for OECD's address, as in `_stream_to_file`.
 
     Returns:
         A `Delivery` for the bytes written, ``None`` for an OECD download
@@ -1945,7 +2037,7 @@ def _fetch_bulk_file(
             than the cached one, or its download failed.
     """
     try:
-        validator = _stream_to_file(url, {"Accept-Encoding": "gzip"}, path)
+        validator = _stream_to_file(url, {"Accept-Encoding": "gzip"}, path, stamp=stamp)
     except BulkDownloadHTTPError as refusal:
         if base is None or not _refused(refusal):
             raise
@@ -2310,8 +2402,8 @@ def register_bulk_file(
     """Put a bulk file downloaded outside oda-reader into the bulk cache.
 
     Use this when OECD's Cloudflare front end challenges a bulk download
-    (`BulkDownloadChallengeError`). Download the file in a browser, then
-    register it. The entry is stored under the key a download of `url`
+    (`BulkDownloadChallengeError`). Download the file in a browser from the
+    link the error prints, then register it. The entry is stored under the key a download of `url`
     would use and never expires. Register soon after the browser download,
     or pass the `version` the challenge error printed.
 
@@ -2537,7 +2629,7 @@ def _parse_ext_resource_entries(xml: str) -> dict[str, tuple[str, str | None]]:
     return resources
 
 
-# URLs `_fetch_revalidation_token` has already warned about once in this
+# URLs `_probe_bulk_file` has already warned about once in this
 # process. A host that blocks the probe fails the same way on every
 # resolution, so only the first failure per URL is worth a warning.
 # Later ones log at debug instead.
@@ -2569,8 +2661,14 @@ def _describe_bulk_download_error(error: BulkDownloadHTTPError) -> str:
 
 
 def _fetch_revalidation_token(url: str) -> str | None:
-    """Return the token half of `_fetch_revalidation_validator`, or `None`."""
-    return _probe_bulk_file(url).token
+    """Return the version token the host gives at *url* itself, or `None`.
+
+    `register_bulk_file` records it for a file downloaded from *url* in a
+    browser. The edge cache may have answered the browser with an older file, so
+    the token must come from the same address. A reader then finds OECD's newer
+    token and downloads the new file.
+    """
+    return _probe_bulk_file(url, stamp="").token
 
 
 def _response_validator(
@@ -2591,7 +2689,7 @@ def _fetch_revalidation_validator(
     return _probe_bulk_file(url).validator
 
 
-def _probe_bulk_file(url: str) -> BulkProbe:
+def _probe_bulk_file(url: str, *, stamp: str | None = None) -> BulkProbe:
     """Ranged-GET *url* for a lightweight cache-invalidation token (ETag, else Last-Modified).
 
     Every resolved bulk URL is probed, because the file host is the only
@@ -2623,6 +2721,8 @@ def _probe_bulk_file(url: str) -> BulkProbe:
 
     Args:
         url: The already-resolved, allowlist-checked bulk-download URL.
+        stamp: As in `_stream_to_file`. The probe returned carries it, for the
+            download to use.
 
     Returns:
         A `BulkProbe` whose validator is `(token, "etag")` for an `ETag`
@@ -2632,24 +2732,26 @@ def _probe_bulk_file(url: str) -> BulkProbe:
         raw Last-Modified header when it carried a validator.
     """
     headers = {**DEFAULT_HEADERS, "Range": "bytes=0-0"}
+    stamp = edge_stamp() if stamp is None else stamp
+    no_token = BulkProbe(None, stamp=stamp)
     try:
         _validate_allowed_host(url)
         API_RATE_LIMITER.wait()
         with _get_with_validated_redirects(
-            _get_bulk_stream_session(), url, headers, timeout=(10, 30)
+            _get_bulk_stream_session(), url, headers, timeout=(10, 30), stamp=stamp
         ) as response:
             error = _classify_bulk_download_response(
                 response, url=url, include_body_preview=False
             )
             if error is not None:
                 _warn_revalidation_failure(url, _describe_bulk_download_error(error))
-                return BulkProbe(None, refused=_refused(error))
+                return replace(no_token, refused=_refused(error))
 
             if response.status_code not in (200, 206):
                 _warn_revalidation_failure(
                     url, f"HTTP {response.status_code} (expected 200 or 206)"
                 )
-                return BulkProbe(None)
+                return no_token
 
             if response.status_code == 200:
                 logger.debug(
@@ -2658,13 +2760,15 @@ def _probe_bulk_file(url: str) -> BulkProbe:
                 )
             if validator := _response_validator(response.headers):
                 return BulkProbe(
-                    validator, last_modified=response.headers.get("Last-Modified")
+                    validator,
+                    last_modified=response.headers.get("Last-Modified"),
+                    stamp=stamp,
                 )
             _warn_revalidation_failure(
                 url,
                 f"HTTP {response.status_code} carried neither ETag nor Last-Modified",
             )
-            return BulkProbe(None)
+            return no_token
     except (
         ValueError,
         LookupError,
@@ -2677,7 +2781,7 @@ def _probe_bulk_file(url: str) -> BulkProbe:
             else str(e)
         )
         _warn_revalidation_failure(url, message)
-        return BulkProbe(None)
+        return no_token
 
 
 def _finalize_resolved_url(url: str) -> str:
@@ -2755,10 +2859,9 @@ def get_bulk_file_url(
             suffix, e.g. ``"CRS-Parquet"``.
         latest_flow: An explicit starting version to try. If ``None`` the
             version is discovered automatically.
-        bypass_annotation_cache: If ``True``, bypass the 7-day HTTP cache on
-            the dataflow XML fetch and overwrite it with a fresh response.
-            Also re-reads the latest dataflow version and skips the cached
-            one.
+        bypass_annotation_cache: If ``True``, bypass the cached dataflow
+            listing, which is otherwise up to a day old, and overwrite it
+            with a fresh response.
 
     Returns:
         str: The resolved, percent-encoded, allowlist-checked URL.
@@ -2798,7 +2901,7 @@ def get_bulk_file_url_with_version(
     `CacheEntry.version` (see `bulk_download_parquet`'s `version` param):
 
     - The token is the resolved URL's `ETag`, else `Last-Modified`, read by
-      a `_fetch_revalidation_token` one-byte ranged GET. Any rewrite of the
+      a `_probe_bulk_file` one-byte ranged GET. Any rewrite of the
       file changes it, including one under an unchanged label date.
     - If that probe fails, the token is `None`. The cache then skips the
       version comparison and keeps the stored token, so a cached copy stays
@@ -2810,12 +2913,11 @@ def get_bulk_file_url_with_version(
        *bypass_annotation_cache* is set: then the newer of *latest_flow* and
        the discovered version goes first and the other is the fallback, since
        an old version may still answer with a retired file.
-    2. If it fails (non-2xx, or the label isn't found), call
-       :func:`~oda_reader.download.version_discovery.discover_latest_version`
-       to obtain the authoritative latest version and retry once.
-    3. If *latest_flow* is ``None``, discover the version unconditionally
-       before making any request.
-    4. If discovery itself fails, fall back to a decrement scan from 2.0.
+    2. If it fails (non-2xx, or the label isn't found), or *latest_flow* is
+       ``None``, read the newest listing with
+       :func:`~oda_reader.download.version_discovery.read_latest_listing`. Its
+       text holds the annotations, so no second request is made.
+    3. If that fails or lacks the label, fall back to a decrement scan from 2.0.
 
     Args:
         flow_url: The base URL of the dataflow (without a version suffix),
@@ -2824,10 +2926,10 @@ def get_bulk_file_url_with_version(
             suffix, e.g. ``"CRS-Parquet"``.
         latest_flow: An explicit starting version to try. If ``None`` the
             version is discovered automatically.
-        bypass_annotation_cache: If ``True``, bypass the 7-day HTTP cache on
-            the dataflow XML fetch and overwrite it with a fresh response.
-            Also re-reads the latest dataflow version and skips the cached
-            one.
+        bypass_annotation_cache: If ``True``, bypass the cached dataflow
+            listing, which is otherwise up to a day old, and overwrite it
+            with a fresh response. The version token is then that of OECD's
+            own copy of the file, past the edge cache.
             Used by `bulk_download_parquet`'s stale-annotation recovery,
             for the narrower case that recovery covers (a retired dataflow
             version, or a renamed/moved file -- not routine republishing,
@@ -2863,7 +2965,8 @@ def _resolve_and_probe_bulk_file(
     As `get_bulk_file_url_with_version`, which wraps it, but returns the
     whole `BulkProbe`, so a bulk reader can tell `bulk_download_parquet`
     whether OECD refused the probe. The probe carries the label's release
-    id as `BulkProbe.label_release`.
+    id as `BulkProbe.label_release`. With *bypass_annotation_cache* the probe,
+    and the download that follows it, reach OECD's own copy of the file.
 
     Raises:
         RuntimeError: If no URL for *label* can be found even after version
@@ -2873,7 +2976,9 @@ def _resolve_and_probe_bulk_file(
     url, label_release = _resolve_bulk_file(
         flow_url, label, latest_flow, bypass_annotation_cache=bypass_annotation_cache
     )
-    probe = _probe_bulk_file(url)
+    probe = _probe_bulk_file(
+        url, stamp=edge_stamp(to_the_second=bypass_annotation_cache)
+    )
     return url, replace(probe, label_release=label_release)
 
 
@@ -2920,15 +3025,20 @@ def _resolve_bulk_file(
 
     dataflow_id = _extract_dataflow_id_from_flow_url(flow_url)
 
+    # The newest listing's text by its version, once `_discover` has read it.
+    listings: dict[str, str] = {}
+
     def _try_version(version: float | int | str) -> tuple[str, str | None] | None:
         """Attempt to resolve *label* to a URL for a given dataflow version."""
-        status, response, _ = _get_response_text(
-            f"{flow_url}{version}",
-            headers=headers,
-            force_refresh=bypass_annotation_cache,
-        )
-        if status > 299:
-            return None
+        response = listings.get(str(version))
+        if response is None:
+            status, response, _ = _get_response_text(
+                f"{flow_url}{version}",
+                headers=headers,
+                force_refresh=bypass_annotation_cache,
+            )
+            if status > 299:
+                return None
         return _parse_ext_resource_entries(response).get(label)
 
     def _finalize(result: tuple[str, str | None]) -> tuple[str, str | None]:
@@ -2939,10 +3049,12 @@ def _resolve_bulk_file(
         if dataflow_id is None:
             return None
         try:
-            return discover_latest_version(dataflow_id, refresh=bypass_annotation_cache)
+            listing = read_latest_listing(dataflow_id, refresh=bypass_annotation_cache)
         except (ConnectionError, ValueError):
             logger.info("Version discovery failed; falling back to version scan.")
             return None
+        listings[listing.version] = listing.text
+        return listing.version
 
     def _candidates() -> typing.Iterator[str]:
         """The versions to try, in order. Discovery runs only when reached."""
@@ -2955,8 +3067,8 @@ def _resolve_bulk_file(
             return
         # A bypass means the caller's URL went stale. An older version may
         # still answer 200 with the retired file, so the newer goes first.
-        # The discovered version can be the older one, since an edge cache
-        # can hold an old answer to `latest`.
+        # The discovered version can be the older one when OECD does not confirm
+        # it (`read_latest_listing`).
         known = {v for v in (explicit, _discover()) if v is not None}
         yield from sorted(known, key=_version_numbers, reverse=True)
 

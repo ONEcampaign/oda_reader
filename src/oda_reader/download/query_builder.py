@@ -1,10 +1,15 @@
 """A module for constructing SDMX API queries for the OECD data."""
 
 import logging
+import re
 import warnings
 from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
 
-from oda_reader.download.version_discovery import sdmx_rest_host
+from oda_reader.download.version_discovery import (
+    DCD_PUBLIC_REST_HOST,
+    sdmx_rest_host,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +64,9 @@ V2_DATA_PATH: str = "v2/data/dataflow/"
 AGENCY_ID: str = "OECD.DCD.FSD"
 SHAPE: str = "dimensionAtObservation=AllDimensions"
 FORMAT: str = "csvfilewithlabels"
+
+# The end year of a query that asks for every year. No table has data after it.
+_OPEN_END_YEAR = 2100
 
 
 class QueryBuilder:
@@ -201,13 +209,25 @@ class QueryBuilder:
         return ".".join(self._to_filter_str(values.get(d)) for d in order)
 
     def set_time_period(
-        self, start: int | str | None, end: int | str | None
+        self,
+        start: int | str | None,
+        end: int | str | None,
+        *,
+        data_loaded: datetime | None = None,
     ) -> "QueryBuilder":
         """Set the time period for the query. The time period is inclusive.
+
+        The edge cache of the ``dcd-public`` host can repeat its answer to an
+        address for 30 days. With *data_loaded*, a query there that ends with a
+        year, or has no end, ends at that time of day on 31 December. The rows
+        are the same, and the address changes when the OECD loads new data. The
+        ``public`` host refuses a time of day, so its queries are left alone, as
+        are those of API version 2.
 
         Args:
             start (int | str): The start year or date.
             end (int | str): The end year or date.
+            data_loaded (datetime | None): When the OECD loaded the data.
 
         Returns:
             Self: Returns self to allow for method chaining.
@@ -222,6 +242,13 @@ class QueryBuilder:
                 self.params["c[TIME_PERIOD]"] = f"ge:1950+le:{end}"
 
         else:
+            if (
+                data_loaded is not None
+                and self.base_url.startswith(DCD_PUBLIC_REST_HOST)
+                and (not end or re.fullmatch(r"\d{4}", str(end)))
+            ):
+                time_of_day = data_loaded.astimezone(UTC).strftime("%H:%M:%S")
+                end = f"{end or _OPEN_END_YEAR}-12-31T{time_of_day}"
             if start:
                 self.params["startPeriod"] = start
             if end:

@@ -32,8 +32,9 @@ from that copy. It never reads a bulk file remotely.
 Before a download, ODA Reader sends one single-byte request to read the file's version token
 (its `ETag`, or `Last-Modified` when no `ETag` is sent). It downloads the file only when it has
 no copy, when the token has changed, or when the copy is past its 90-day TTL. Otherwise it reads
-the copy it has. A copy that OECD last modified later than the file it offers also stays for
-30 days after its download, since OECD's servers can offer an old copy of a file that long.
+the copy it has. The request carries a stamp that changes every hour, so OECD's cache does not
+serve a copy of the file older than about an hour. A local copy that OECD last modified later than
+the file it offers stays for one day after its download, since the offered file can be that old copy.
 `refresh=True` downloads in every case.
 
 OECD may change bulk file names, for example by adding a timestamp. ODA Reader does not hard-code
@@ -434,7 +435,7 @@ Online, `release()` reads the token of the file OECD publishes now and downloads
 `scan()` and `release()` take the same keyword arguments:
 
 - `offline=True` makes no network request and uses the cached or registered copy, whatever its age. A cold cache raises `BulkFileNotCachedError`.
-- `refresh=True` downloads the bulk file again and bypasses the cached dataflow annotations and the cached latest dataflow version, so it asks the OECD again at the time of the call. The OECD's own servers can answer with an older copy, for days for a file and for up to 30 days for the dataflow version of CRS and Multisystem. It cannot be combined with `offline=True`.
+- `refresh=True` downloads the bulk file again and bypasses the cached dataflow annotations and the cached latest dataflow version, so it asks the OECD at an address made for that call, which its caches hold no copy of. It cannot be combined with `offline=True`.
 - `cache_dir=` reads and writes the bulk file and its conversion under another cache root for this call only, leaving the process-wide root unchanged. The dataflow annotations are still looked up through the process-wide HTTP cache.
 
 `oda_reader.cache_info()` lists the cached bulk files as `BulkFileInfo` records: `dataset`, `release`, `label_release`, `downloaded`, `source`, `size_bytes`, `derived_bytes`, `stale`, `path` and `published`. `source` is `"download"` for a file from OECD, `"mirror"` for one from the [bulk-file mirror](#bulk-file-mirror) after OECD refused the download, or `"registered"` for one put in with `register_bulk_file`. `derived_bytes` is the disk space of the Parquet files `scan()` made from the bulk file. A CRS hard link counts as 0.
@@ -621,20 +622,21 @@ the file and prints the call that registers a copy downloaded in a browser:
 
 ```text
 Cloudflare presented an interactive challenge for https://webfs-dcd.oecd.org/.../CRS.parquet.
-Open that URL in a browser to download CRS.parquet, then register the file so
+Open https://webfs-dcd.oecd.org/.../CRS.parquet?refresh=2026121910 in a browser to download CRS.parquet, then register the file so
 oda-reader reads it from the cache:
 
     import oda_reader
     oda_reader.register_bulk_file('~/Downloads/CRS.parquet', dataset='crs', url='https://webfs-dcd.oecd.org/.../CRS.parquet', version='"5f1c..."')
 ```
 
-The error also carries these values as attributes: `url`, `filename`,
+The error also carries these values as attributes: `url`, `browser_url` (the
+address to open, which gets past old copies in OECD's cache), `filename`,
 `dataset` (set when a named reader such as `bulk_download_crs()` made the
 request), `version` (the host's token, when it could be read) and `cf_ray`.
 
 #### Register a file downloaded in a browser
 
-Open the URL in a browser, let it save the file, then register it:
+Open the address the message gives in a browser, let it save the file, then register it:
 
 ```python
 import oda_reader

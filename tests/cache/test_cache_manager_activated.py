@@ -51,7 +51,7 @@ def test_bulk_download_parquet_uses_cache_manager(tmp_path, monkeypatch) -> None
     url = "https://webfs-dcd.oecd.org/files/dotStat/DSD_CRS/TESTID123.zip"
     expected_key = hashlib.sha1(url.encode()).hexdigest()
 
-    def fake_stream(url_: str, headers: dict, path: Path) -> None:
+    def fake_stream(url_: str, headers: dict, path: Path, **_kwargs) -> None:
         _make_valid_zip(path)
 
     monkeypatch.setattr(download_tools, "_stream_to_file", fake_stream)
@@ -119,7 +119,7 @@ def test_testzip_skipped_on_cache_hit(tmp_path) -> None:
 def test_use_raw_cache_false_skips_cache(tmp_path, monkeypatch) -> None:
     """use_raw_cache=False: no zip ends up in the cache dir after the call."""
 
-    def fake_stream(url_: str, headers: dict, path: Path) -> None:
+    def fake_stream(url_: str, headers: dict, path: Path, **_kwargs) -> None:
         _make_valid_zip(path)
 
     monkeypatch.setattr(download_tools, "_stream_to_file", fake_stream)
@@ -136,7 +136,7 @@ def test_use_raw_cache_false_skips_cache(tmp_path, monkeypatch) -> None:
 def test_use_raw_cache_false_validates_corrupt(tmp_path, monkeypatch) -> None:
     """use_raw_cache=False: validation still runs and raises BulkPayloadCorruptError."""
 
-    def bad_stream(url_: str, headers: dict, path: Path) -> None:
+    def bad_stream(url_: str, headers: dict, path: Path, **_kwargs) -> None:
         path.write_bytes(b"NOT A ZIP" * 50)
 
     monkeypatch.setattr(download_tools, "_stream_to_file", bad_stream)
@@ -154,7 +154,7 @@ def test_use_raw_cache_false_iterator_cleans_temp_on_exhaustion(
     """Iterator + use_raw_cache=False must delete the temp zip on completion."""
     written_paths: list[Path] = []
 
-    def fake_stream(url_: str, headers: dict, path: Path) -> None:
+    def fake_stream(url_: str, headers: dict, path: Path, **_kwargs) -> None:
         written_paths.append(path)
         _make_valid_zip(path)
 
@@ -179,7 +179,7 @@ def test_use_raw_cache_false_extraction_error_cleans_temp(monkeypatch) -> None:
     """A non-BadZipFile error during extraction must still delete the temp zip."""
     written_paths: list[Path] = []
 
-    def fake_stream(url_: str, headers: dict, path: Path) -> None:
+    def fake_stream(url_: str, headers: dict, path: Path, **_kwargs) -> None:
         written_paths.append(path)
         _make_valid_zip(path)
 

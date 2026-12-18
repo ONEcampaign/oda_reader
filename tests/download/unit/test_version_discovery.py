@@ -272,19 +272,20 @@ class TestResolveDataflow:
         assert resolve_dataflow(DAC1, "1.5") is pinned
         assert mock_http.call_count == 2
 
-    def test_re_resolved_after_a_day(self, mock_http, clock):
-        """A long-lived process sees a release and newly loaded data."""
+    def test_re_resolved_after_an_hour(self, mock_http, clock):
+        """The HTTP cache then says whether its answer still stands."""
         resolve_dataflow(DAC1)
         resolve_dataflow(DAC1, "1.8")
 
-        clock.return_value = 86399.0
+        clock.return_value = 3599.0
         resolve_dataflow(DAC1)
         assert mock_http.call_count == 2
 
-        clock.return_value = 86400.0
+        clock.return_value = 3600.0
         resolve_dataflow(DAC1)
         resolve_dataflow(DAC1, "1.8")
         assert mock_http.call_count == 4
+        assert not any(_force_refresh_flags(mock_http))
 
     @pytest.mark.parametrize("version", [None, "1.8"])
     def test_cached_failure_is_asked_again(self, mock_http, version):
@@ -378,13 +379,13 @@ class TestDataVersion:
         del payload["data"]["contentConstraints"][0]["validFrom"]
         http.return_value = (200, json.dumps(payload), False)
 
-        loaded = version_discovery._loaded_data(DAC1, None, force_refresh=False)
+        loaded = version_discovery._loaded_data(DAC1, force_refresh=False)
         assert loaded == (("1.5", None), True)
 
     def test_reads_the_highest_version_with_data(self, http):
         http.return_value = (200, _constraint("1.9", "1.10"), False)
 
-        loaded = version_discovery._loaded_data(DAC1, None, force_refresh=False)
+        loaded = version_discovery._loaded_data(DAC1, force_refresh=False)
         assert loaded == (("1.10", DAC1_LOADED), True)
 
     @pytest.mark.parametrize(
@@ -492,12 +493,11 @@ def test_latest_lookup_expires_after_one_day(
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("version", [LATEST_PUBLISHED, "1.8"])
-def test_constraint_lookup_expires_after_one_day(temp_cache_dir, version):
+def test_constraint_lookup_expires_after_one_day(temp_cache_dir):
     session = _http_primitives._get_http_session()
     url = (
         "https://sdmx.oecd.org/public/rest/contentconstraint/OECD.DCD.FSD"
-        f"/CR_A_DSD_DAC1@DF_DAC1/{version}"
+        "/CR_A_DSD_DAC1@DF_DAC1/latest"
     )
 
     assert get_url_expiration(url, session.settings.urls_expire_after) == 86400

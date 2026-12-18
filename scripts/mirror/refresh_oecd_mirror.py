@@ -4,12 +4,10 @@ For each dataset in ``BULK_DATASETS`` the script first reads OECD's current
 release of the dataset from the SDMX API: the dataflow's "actual" content
 constraint, identified by its version, ``validFrom`` and observation count.
 OECD changes that constraint when it publishes the dataset, about three times
-a year. An edge cache in front of the ``dcd-public`` host, which serves CRS and
-Multisystem, can answer with a constraint up to 30 days old. The script finds a
-new version past it by asking for the versions that could follow. When OECD
-reloads a dataset's data under an unchanged version, the script can keep
-reading the older ``validFrom`` for up to 30 days, and the mirror keeps its
-file until then.
+a year. ``find_newest_constraint`` asks for the constraint at an address the edge
+cache in front of the SDMX API holds no copy for, so a run also sees a new
+``validFrom`` when OECD reloads a dataset's data under an unchanged version.
+When that answer may still be an old copy, the dataset fails.
 
 When the manifest records that the mirror's copy was confirmed for that
 release, the entry carries OECD's Last-Modified date, and the bucket holds
@@ -21,9 +19,9 @@ token keeps it confirmed, stamps ``checked_at`` and records the date.
 
 Otherwise it resolves OECD's bulk-file URL and probes its version token. The
 file server's edge cache can hold a replaced file for days, so the probe and
-the download add a ``refresh`` parameter holding the time to the URL, an
-address the edge has no copy for. The manifest and the staged metadata name
-the URL without it.
+the download add one ``refresh`` parameter, holding the time to the second, to
+the URL. The edge has no copy for that address, and both requests see the same
+file. The manifest and the staged metadata name the URL without it.
 
 A new token, or an object missing from the bucket, means a download: the
 script checks that the file is a whole zip or parquet file, uploads it to
@@ -182,11 +180,12 @@ import typing
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlsplit
 
 import requests
 
 from oda_reader._cache.manager import http_date
+from oda_reader._http_primitives import edge_stamp
 from oda_reader.download.download_tools import (
     BULK_DATASETS,
     _extract_dataflow_id_from_flow_url,
@@ -1068,16 +1067,16 @@ def _refresh_dataset(
 
     # A probe is one request, which `_probe_bulk_file` does not retry, so
     # any refusal is retried here.
-    address = _address_past_edge(url, at=now)
+    stamp = edge_stamp(to_the_second=True)
     started = _clock()
-    probe = _probe_bulk_file(address)
+    probe = _probe_bulk_file(url, stamp=stamp)
     attempt = 1
     while probe.refused and retries.wait(
         dataset, "version request", attempt, elapsed=_clock() - started
     ):
         attempt += 1
         started = _clock()
-        probe = _probe_bulk_file(address)
+        probe = _probe_bulk_file(url, stamp=stamp)
     probed = probe.token
     if probe.refused:
         raise refused("version request")
@@ -1118,7 +1117,7 @@ def _refresh_dataset(
         while True:
             started = _clock()
             try:
-                delivery = _stream_to_file(address, _DOWNLOAD_HEADERS, path)
+                delivery = _stream_to_file(url, _DOWNLOAD_HEADERS, path, stamp=stamp)
                 break
             except BulkDownloadHTTPError as e:
                 if not _refused(e):
@@ -1501,20 +1500,6 @@ def _first_seen(
     return now
 
 
-def _address_past_edge(url: str, *, at: datetime) -> str:
-    """*url* with the time *at* in a ``refresh`` parameter.
-
-    The edge cache of OECD's file server keeps one copy per address and can
-    serve an old one for days. It has no copy for a new address, so OECD's own
-    server answers. The probe and the download of a dataset share one address,
-    so both see the same file.
-    """
-    parts = urlsplit(url)
-    refresh = f"refresh={int(at.timestamp())}"
-    query = f"{parts.query}&{refresh}" if parts.query else refresh
-    return urlunsplit(parts._replace(query=query))
-
-
 def _read_release(flow_url: str, *, releases: dict[str, _Release]) -> _Release:
     """OECD's current release of the dataflow at *flow_url*.
 
@@ -1843,8 +1828,8 @@ def _stage_dataset(
 
     # Taken before the probe, so it is no later than OECD's answer.
     staged_at = _now()
-    address = _address_past_edge(url, at=staged_at)
-    probe = _probe_bulk_file(address)
+    stamp = edge_stamp(to_the_second=True)
+    probe = _probe_bulk_file(url, stamp=stamp)
     if probe.refused:
         raise RefreshError(_stage_refusal(dataset, "version request", url))
     if probe.validator is None:
@@ -1895,7 +1880,7 @@ def _stage_dataset(
     with tempfile.TemporaryDirectory(prefix="oda-mirror-") as tmp:
         path = Path(tmp) / f"download{extension}"
         try:
-            delivery = _stream_to_file(address, _DOWNLOAD_HEADERS, path)
+            delivery = _stream_to_file(url, _DOWNLOAD_HEADERS, path, stamp=stamp)
         except BulkDownloadHTTPError as e:
             if not _refused(e):
                 raise
