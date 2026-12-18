@@ -16,9 +16,10 @@
 #      mirror.
 # When every dataset is already current, it says so and stops after step 1. When OECD
 # has published a release but its file server still serves the old file, step 1 stages
-# a confirmation that the job records without confirming, so the mirror counts the
-# release's three-day wait from this run. If that is all it staged, the script runs
-# the job and then says to try again in a few hours.
+# a confirmation, which the job records without confirming the release. A new file
+# dated more than a day before the release is published without confirming it either.
+# If nothing else was staged, the script runs the job and then says to try again in a
+# few hours.
 #
 # Arguments go to step 1, for example --dataset dac1. Safe to run again.
 # Refuses to run unless the checkout is on main, since the refresher imports this
