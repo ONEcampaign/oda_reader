@@ -278,7 +278,7 @@ cpa_2015 = download_cpa_file(year=2015)
 download_cpa_file(year=2015, save_to_path="./data/")
 ```
 
-The USD columns are in millions, as in `download_cpa()` and the CRS files. The OECD publishes the files in thousands, and the reader converts them. The file's column names are PascalCase, such as `DonorCode`.
+The USD columns are in millions, as in `download_cpa()` and the CRS files. The OECD publishes the files in thousands, and the reader converts them. The file's column names are PascalCase, such as `DonorCode`. If the OECD refuses the download, register a browser download with `register_bulk_file()` and call `download_cpa_file()` again. `bulk_download_parquet()` returns the file as published, in thousands.
 
 The OECD updates the API and the files separately, so they can hold different data for the same year. In December 2026 the API's data was from 16 December and the files were from 8 October, and 2024 gross disbursements were 0.3% higher in the API. Use `download_cpa()` for the newest figures of the years it holds.
 

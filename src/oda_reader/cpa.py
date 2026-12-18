@@ -92,10 +92,14 @@ def download_cpa_file(
 
     Raises:
         RuntimeError: If the OECD lists no CPA file for `year`.
-        ValueError: If the file's USD columns are in an unknown unit.
-        pandas.errors.ParserError: If a record does not have the number of fields
-            the header names. The OECD has published CPA files with extra delimiters
-            inside their records, which move the later fields to the wrong columns.
+        ValueError: If the file's USD columns are in an unknown unit, or a record
+            does not have the number of fields the header names. The OECD has
+            published CPA files with extra delimiters inside their records, which
+            move the later fields to the wrong columns.
+        BulkDownloadChallengeError: If the OECD's file host challenges the
+            download. Register a browser download with `register_bulk_file`, then
+            call this function again. `bulk_download_parquet` returns the file as
+            published, in thousands and without the check of its records.
 
     """
 

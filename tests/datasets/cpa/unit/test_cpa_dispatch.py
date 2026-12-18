@@ -193,5 +193,5 @@ class TestDownloadCpaFile:
         )
         mocker.patch.object(dt, "_ensure_cached_bulk_file", return_value=(payload, {}))
 
-        with pytest.raises(pd.errors.ParserError):
+        with pytest.raises(ValueError):
             cpa_module.download_cpa_file(2023)

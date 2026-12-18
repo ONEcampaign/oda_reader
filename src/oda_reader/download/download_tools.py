@@ -258,29 +258,46 @@ def _detect_delimiter(file_obj: typing.IO[bytes], sample_size: int = 8192) -> st
 
 
 def _check_record_widths(
-    file_obj: typing.IO[bytes], delimiter: str, *, member: str
+    file_obj: typing.IO[bytes], delimiter: str, *, member: str, every_record: bool
 ) -> None:
-    """Raise unless every record of *file_obj* has as many fields as its header.
+    """Raise if a record of *file_obj* does not fit the header's columns.
 
     A record with a delimiter too many or too few has its later fields under the
     wrong columns, and a total of one column does not show it.
 
+    The first record must not be wider than the header, because pandas then
+    takes its first field as the index and moves every value one column to the
+    left. pandas itself refuses a later record wider than the first.
+
+    Args:
+        file_obj: The delimited file. It is read and rewound.
+        delimiter: Its delimiter.
+        member: Its name, for the error.
+        every_record: If True, every record must have as many fields as the
+            header.
+
     Raises:
-        pd.errors.ParserError: If a record has another number of fields.
+        ValueError: If a record does not fit.
     """
     text = io.TextIOWrapper(file_obj, encoding="utf-8", newline="")
     try:
-        records = csv.reader(text, delimiter=delimiter, quotechar='"')
+        reader = csv.reader(text, delimiter=delimiter, quotechar='"')
+        # A blank line is an empty record, which pandas skips.
+        records = (record for record in reader if record)
         width = len(next(records, []))
-        bad_lines = [records.line_num for record in records if len(record) != width]
+        if every_record:
+            bad_lines = [reader.line_num for record in records if len(record) != width]
+        else:
+            first = next(records, [])
+            bad_lines = [reader.line_num] if len(first) > width else []
     finally:
         text.detach()
     file_obj.seek(0)
     if bad_lines:
-        raise pd.errors.ParserError(
-            f"{member}: {len(bad_lines)} records do not have the {width} fields of "
-            f"the header, the first at line {bad_lines[0]}, so their columns cannot "
-            "be told apart. The OECD published the file this way."
+        raise ValueError(
+            f"{member}: the record at line {bad_lines[0]} does not have the {width} "
+            f"fields of the header ({len(bad_lines)} such records found), so its "
+            "values cannot be matched to columns. The OECD published the file this way."
         )
 
 
@@ -297,32 +314,22 @@ def _read_delimited(
             short records.
 
     Raises:
-        pd.errors.ParserError: If a record has more fields than the header, or
-            another number with *fixed_width*.
+        ValueError: If a record has more fields than the header, or another
+            number with *fixed_width*.
     """
     with archive.open(member) as file_obj:
         delimiter = _detect_delimiter(file_obj)
         logger.info(f"Detected delimiter for {member}: '{delimiter}'")
-        if fixed_width:
-            _check_record_widths(file_obj, delimiter, member=member)
-        with warnings.catch_warnings():
-            # By default pandas takes the first field of a record wider than the
-            # header as the index, which moves every value one column to the left.
-            # With index_col=False it drops the last field and warns.
-            warnings.simplefilter("error", pd.errors.ParserWarning)
-            try:
-                return pd.read_csv(
-                    file_obj,
-                    delimiter=delimiter,
-                    encoding="utf-8",
-                    quotechar='"',
-                    low_memory=False,
-                    index_col=False,
-                )
-            except pd.errors.ParserWarning as warning:
-                raise pd.errors.ParserError(
-                    f"{member} has records with more fields than its header."
-                ) from warning
+        _check_record_widths(
+            file_obj, delimiter, member=member, every_record=fixed_width
+        )
+        return pd.read_csv(
+            file_obj,
+            delimiter=delimiter,
+            encoding="utf-8",
+            quotechar='"',
+            low_memory=False,
+        )
 
 
 def _open_zip(response_content: bytes | Path) -> zipfile.ZipFile:
