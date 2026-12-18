@@ -104,13 +104,14 @@ def _data_version(dataflow_id: str, *, force_refresh: bool) -> str | None:
     constraint could not be read or names no version, and is logged.
     """
     problem: object = "it names no version"
+    from_cache = False
     url = (
         f"{sdmx_rest_host(dataflow_id)}contentconstraint/{AGENCY_ID}"
         f"/CR_A_{dataflow_id}/latest"
     )
     urn_prefix = f"Dataflow={AGENCY_ID}:{dataflow_id}("
     try:
-        status_code, text, _ = get_response_text(
+        status_code, text, from_cache = get_response_text(
             url, headers={"Accept": _CONSTRAINT_ACCEPT}, force_refresh=force_refresh
         )
         if status_code == 200:
@@ -127,6 +128,9 @@ def _data_version(dataflow_id: str, *, force_refresh: bool) -> str | None:
             problem = f"HTTP {status_code}"
     except (RequestException, ValueError, KeyError, TypeError, AttributeError) as error:
         problem = repr(error)
+    if from_cache and not force_refresh:
+        # The OECD may have repaired the answer since it was cached.
+        return _data_version(dataflow_id, force_refresh=True)
     logger.warning(
         f"Could not read which version of dataflow '{dataflow_id}' has data from "
         f"{url}: {problem}. Reading the latest version, which may have no data yet."
