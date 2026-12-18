@@ -265,6 +265,8 @@ us_nga = download_cpa(
 
 The available filters match the CRS and can be listed with `get_available_filters("cpa")`.
 
+`download_cpa()` and `download_cpa_file()` both read the OECD's current CPA measure, which is derived entirely from the CRS. The files apply it to every year from 2010. The OECD also has an older dataset with almost the same name (`DSD_DAC2@DF_CPA`, 2000 to 2022), which uses the previous method and which ODA Reader does not read. The OECD says the two measures should not be presented together in one time series.
+
 OECD's API holds CPA for recent years only (2022 to 2024 in December 2026) and can time out on a large query. It also publishes one file per year, from 2010 on, which `download_cpa_file()` downloads:
 
 ```python
