@@ -7,8 +7,8 @@
   OECD listed Multisystem 1.8 with no data while 1.7 held the dataset, so `download_multisystem()`
   raised `ConnectionError`. A lookup of the latest version now reads the dataflow's content
   constraint, which names the version whose data is loaded. This adds one request per dataflow a
-  day. When the constraint cannot be read, the latest version is used for five minutes and a
-  warning is logged. An explicit `dataflow_version` is read as given. The bulk readers still take
+  day. When the constraint cannot be read, the last version known to have data is used, else the
+  newest one published. A warning is logged and the OECD is asked again after five minutes. An explicit `dataflow_version` is read as given. The bulk readers still take
   the current files from the newest version published, whether or not it has data.
 
 - **API queries read data the OECD has replaced under the same version.** `download_dac1()` and the

@@ -137,17 +137,19 @@ class DataFrameCache:
 
         cache_file = self.cache_dir / f"{cache_key}.parquet"
 
-        if cache_file.exists() and not _is_expired(cache_file):
-            try:
-                logger.info(f"Loading DataFrame from cache (key: {cache_key})")
-                return pd.read_parquet(cache_file)
-            except Exception as e:
-                logger.warning(f"Failed to load cached DataFrame: {e}")
-                # If corrupted, delete it
-                cache_file.unlink(missing_ok=True)
+        try:
+            if _is_expired(cache_file):
                 return None
-
-        return None
+            logger.info(f"Loading DataFrame from cache (key: {cache_key})")
+            return pd.read_parquet(cache_file)
+        except FileNotFoundError:
+            # Never cached, or deleted by another process since it expired.
+            return None
+        except Exception as e:
+            logger.warning(f"Failed to load cached DataFrame: {e}")
+            # If corrupted, delete it
+            cache_file.unlink(missing_ok=True)
+            return None
 
     def set(
         self,

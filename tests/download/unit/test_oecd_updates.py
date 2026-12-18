@@ -35,6 +35,7 @@ class FakeOecd(requests.adapters.BaseAdapter):
         loaded: The version with data.
         loaded_at: When that data was loaded.
         value: The one value a data query returns.
+        constraint_error: The status of the constraint lookup, if it fails.
         requests: The URL of each request received.
     """
 
@@ -44,6 +45,7 @@ class FakeOecd(requests.adapters.BaseAdapter):
         self.loaded = "1.7"
         self.loaded_at = datetime.now(UTC) - timedelta(days=30)
         self.value = 1
+        self.constraint_error: int | None = None
         self.requests: list[str] = []
 
     @property
@@ -64,6 +66,8 @@ class FakeOecd(requests.adapters.BaseAdapter):
     def _answer(self, url: str) -> tuple[int, str]:
         if "/data/" in url:
             return 200, f"DONOR,OBS_VALUE\nUSA,{self.value}\n"
+        if "/contentconstraint/" in url and self.constraint_error:
+            return self.constraint_error, "No Results Found"
         if "/contentconstraint/" in url:
             constraint = (_FIXTURES_DIR / "constraint_dac1.json").read_text()
             payload = json.loads(constraint.replace("(1.8)", f"({self.loaded})"))
@@ -114,12 +118,14 @@ def _read(dataflow_version: str | None = None) -> int:
 
 
 def _a_day_later() -> None:
-    """Expire the lookups of the version with data, in both caches."""
+    """Age the lookups of the version with data by a day, in both caches."""
     version_discovery._structure_cache.clear()
-    session = _http_primitives._get_http_session()
-    session.cache.delete(
-        urls=[url for url in session.cache.urls() if "contentconstraint" in url]
-    )
+    cache = _http_primitives._get_http_session().cache
+    for key, response in list(cache.responses.items()):
+        if "contentconstraint" in response.url:
+            response.created_at -= timedelta(days=1)
+            response.expires = datetime.now(UTC)
+            cache.responses[key] = response
 
 
 @pytest.mark.unit
@@ -133,6 +139,40 @@ def test_data_replaced_under_the_same_version_is_read(oecd, pinned):
 
     _a_day_later()
     assert _read(dataflow_version=pinned) == 2
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("cleared", [False, True])
+def test_failed_lookup_keeps_the_last_answer_for_five_minutes(
+    oecd, mocker, caplog, cleared
+):
+    """It must not pass for the OECD's current answer, and stand for a day."""
+    clock = mocker.patch.object(version_discovery, "monotonic", return_value=0.0)
+    _read()
+    oecd.published = ["1.7", "1.8"]
+    oecd.value, oecd.loaded_at = 2, datetime.now(UTC)
+    if cleared:
+        version_discovery.clear_version_cache()
+    else:
+        _a_day_later()
+
+    oecd.constraint_error = 500
+    assert _read() == 1
+    assert "version 1.7, the last one known to have data" in caplog.text
+
+    oecd.constraint_error = None
+    clock.return_value = 301.0
+    assert _read() == 2
+
+
+@pytest.mark.unit
+def test_missing_constraint_is_not_cached(oecd):
+    oecd.constraint_error = 404
+    resolve_dataflow(DAC1)
+    version_discovery._structure_cache.clear()
+    oecd.constraint_error = None
+
+    assert resolve_dataflow(DAC1).data_loaded is not None
 
 
 @pytest.mark.unit

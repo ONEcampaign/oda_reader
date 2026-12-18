@@ -176,8 +176,15 @@ NO_DATA_LOADED = "doesn't contain a mapping set"
 
 
 def _is_cacheable(response: requests.Response) -> bool:
-    """False for a 404 that says the dataflow version has no data loaded yet."""
-    return response.status_code != 404 or NO_DATA_LOADED not in response.text
+    """False for a 404 that ends when the OECD loads a dataflow's data.
+
+    These are a data query on a version with no data yet, and a lookup of the
+    content constraint that names the version with data.
+    """
+    return response.status_code != 404 or not (
+        "/rest/contentconstraint/" in (response.url or "")
+        or NO_DATA_LOADED in response.text
+    )
 
 
 def _get_http_session() -> requests_cache.CachedSession:

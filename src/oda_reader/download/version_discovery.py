@@ -9,8 +9,8 @@ The OECD publishes a new dataflow version before it loads the version's data,
 and until then a data query for it answers 404. The dataflow's "actual"
 content constraint, ``{host}contentconstraint/OECD.DCD.FSD/CR_A_{dataflow_id}
 /latest``, names the dataflow version that has data and says when that data was
-loaded. A data query reads that version, and falls back to the ``latest``
-dataflow when the constraint cannot be read. Bulk files are listed in the
+loaded. A data query reads that version. When the constraint cannot be read, it
+reads the last version known to have data, else the ``latest`` dataflow. Bulk files are listed in the
 annotations of the ``latest`` dataflow, whether or not its data is loaded.
 
 HTTP calls are made through the project's shared requests-cache session and
@@ -18,12 +18,13 @@ are subject to the global rate limiter — both sourced from _http_primitives
 to avoid a circular import with common.py.
 """
 
+import contextlib
 import json
 import logging
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from time import monotonic
 
 from requests import RequestException
@@ -71,8 +72,11 @@ _TTL_SECONDS = 86400
 _UNCONFIRMED_TTL_SECONDS = 300
 
 # In-process cache: (dataflow_id, requested version, LATEST_PUBLISHED, or None
-# for the latest with data) to the structure and the monotonic time it expires.
-_structure_cache: dict[tuple[str, str | None], tuple[DataflowStructure, float]] = {}
+# for the latest with data) to the structure, the monotonic time it expires and
+# whether the OECD confirmed it.
+_structure_cache: dict[
+    tuple[str, str | None], tuple[DataflowStructure, float, bool]
+] = {}
 
 # Set by clear_version_cache. The first lookup of each key after the clear
 # bypasses the HTTP cache. A key resolved since then is in _structure_cache.
@@ -111,54 +115,75 @@ def _utc(timestamp: str | None) -> datetime | None:
     )
 
 
-def _loaded_data(
-    dataflow_id: str, *, force_refresh: bool
-) -> tuple[str, datetime | None] | None:
+def _read_constraint(
+    dataflow_id: str, *, force_refresh: bool = False, newer_than: datetime | None = None
+) -> tuple[str, datetime | None]:
     """Return the version of a dataflow that has data and when it was loaded.
 
     Reads the dataflow URN the actual content constraint is attached to, such
     as ``...Dataflow=OECD.DCD.FSD:DSD_CRS@DF_CRS(1.7)``, and its ``validFrom``.
-    ``None`` means the constraint could not be read, and is logged.
+
+    Raises:
+        requests.RequestException: If the request fails.
+        ValueError: If the OECD answers with an error or names no version.
     """
-    problem: object = "it names no version"
-    from_cache = False
-    url = (
+    status_code, text, _ = get_response_text(
         f"{sdmx_rest_host(dataflow_id)}contentconstraint/{AGENCY_ID}"
-        f"/CR_A_{dataflow_id}/latest"
+        f"/CR_A_{dataflow_id}/latest",
+        headers={"Accept": _CONSTRAINT_ACCEPT},
+        force_refresh=force_refresh,
+        newer_than=newer_than,
     )
+    if status_code != 200:
+        raise ValueError(f"HTTP {status_code}")
     urn_prefix = f"Dataflow={AGENCY_ID}:{dataflow_id}("
-    try:
-        status_code, text, from_cache = get_response_text(
-            url, headers={"Accept": _CONSTRAINT_ACCEPT}, force_refresh=force_refresh
+    loaded = [
+        (
+            urn.partition(urn_prefix)[2].removesuffix(")"),
+            _utc(constraint.get("validFrom")),
         )
-        if status_code == 200:
-            loaded = [
-                (
-                    urn.partition(urn_prefix)[2].removesuffix(")"),
-                    _utc(constraint.get("validFrom")),
-                )
-                for constraint in json.loads(text)["data"]["contentConstraints"]
-                if constraint.get("type") == "Actual"
-                for urn in constraint["constraintAttachment"]["dataflows"]
-                if urn_prefix in urn
-            ]
-            if loaded:
-                return max(
-                    loaded, key=lambda item: [int(part) for part in item[0].split(".")]
-                )
-        else:
-            problem = f"HTTP {status_code}"
-    except (RequestException, ValueError, KeyError, TypeError, AttributeError) as error:
+        for constraint in json.loads(text)["data"]["contentConstraints"]
+        if constraint.get("type") == "Actual"
+        for urn in constraint["constraintAttachment"]["dataflows"]
+        if urn_prefix in urn
+    ]
+    if not loaded:
+        raise ValueError("the content constraint names no version")
+    return max(loaded, key=lambda item: [int(part) for part in item[0].split(".")])
+
+
+def _loaded_data(
+    dataflow_id: str, *, force_refresh: bool
+) -> tuple[tuple[str, datetime | None] | None, bool]:
+    """Return what `_read_constraint` reads, and whether the OECD confirmed it.
+
+    When the OECD does not answer, the last answer cached is returned, however
+    old, or ``None`` without one. Either is unconfirmed, and logged.
+    """
+    unreadable = (RequestException, ValueError, KeyError, TypeError, AttributeError)
+    a_day_ago = datetime.now(UTC) - timedelta(seconds=_TTL_SECONDS)
+    try:
+        loaded = _read_constraint(
+            dataflow_id, force_refresh=force_refresh, newer_than=a_day_ago
+        )
+    except unreadable as error:
         problem = repr(error)
-    if from_cache and not force_refresh:
-        # The OECD may have repaired the answer since it was cached.
-        return _loaded_data(dataflow_id, force_refresh=True)
-    logger.warning(
-        f"Could not read which version of dataflow '{dataflow_id}' has data from "
-        f"{url}: {problem}. A lookup of the latest version reads the newest one "
-        "published, which may have no data yet."
+    else:
+        return loaded, True
+
+    last_known = None
+    with contextlib.suppress(*unreadable):
+        last_known = _read_constraint(dataflow_id)
+    reading = (
+        "the newest version published, which may have no data yet"
+        if last_known is None
+        else f"version {last_known[0]}, the last one known to have data"
     )
-    return None
+    logger.warning(
+        f"Could not read which version of dataflow '{dataflow_id}' has data: "
+        f"{problem}. Until it can be read, the latest version is {reading}."
+    )
+    return last_known, False
 
 
 def _local_name(element: ET.Element) -> str:
@@ -251,25 +276,27 @@ def _parse_dataflow_structure(xml_text: str, dataflow_id: str) -> DataflowStruct
 
 def _resolve(
     key: tuple[str, str | None],
-    read: Callable[[bool], tuple[DataflowStructure, float]],
+    read: Callable[[bool], tuple[DataflowStructure, bool]],
     *,
     refresh: bool,
 ) -> DataflowStructure:
     """Return the structure cached under *key*, or *read* it and cache it.
 
     *read* takes whether to bypass the HTTP cache, and returns the structure
-    and the seconds it stands for.
+    and whether the OECD confirmed it. An unconfirmed one stands for five
+    minutes, and the lookup after it bypasses the HTTP cache.
     """
+    bypass_http_cache = refresh or _bypass_http_cache_until_resolved
     cached = _structure_cache.get(key)
     if cached is not None and not refresh:
-        structure, expires_at = cached
+        structure, expires_at, confirmed = cached
         if monotonic() < expires_at:
             return structure
+        bypass_http_cache = not confirmed
 
-    structure, lifetime = read(
-        refresh or (_bypass_http_cache_until_resolved and cached is None)
-    )
-    _structure_cache[key] = (structure, monotonic() + lifetime)
+    structure, confirmed = read(bypass_http_cache)
+    lifetime = _TTL_SECONDS if confirmed else _UNCONFIRMED_TTL_SECONDS
+    _structure_cache[key] = (structure, monotonic() + lifetime, confirmed)
     logger.info(
         f"Resolved dataflow '{key[0]}' {key[1] or 'latest'} to {structure.version}"
     )
@@ -311,9 +338,9 @@ def resolve_dataflow(
 
     Results are cached in-process by ``(dataflow_id, version)`` for one day. The
     HTTP cache keeps the lookup of the version with data for one day and that of
-    a version's structure for seven. When the OECD's answer does not say which
-    version has data, the latest published version is used and looked up again
-    after five minutes. Call :func:`clear_version_cache` to see a release
+    a version's structure for seven. When the OECD does not say which version
+    has data, the last one known to have it is used, else the newest published,
+    and the OECD is asked again after five minutes. Call :func:`clear_version_cache` to see a release
     published within the day.
 
     Args:
@@ -333,8 +360,8 @@ def resolve_dataflow(
         ValueError: If the response lacks the dataflow or its key dimensions.
     """
 
-    def read(force_refresh: bool) -> tuple[DataflowStructure, float]:
-        loaded = _loaded_data(dataflow_id, force_refresh=force_refresh)
+    def read(force_refresh: bool) -> tuple[DataflowStructure, bool]:
+        loaded, confirmed = _loaded_data(dataflow_id, force_refresh=force_refresh)
         loaded_version, loaded_at = loaded or (None, None)
         structure = _read_structure(
             dataflow_id,
@@ -343,7 +370,7 @@ def resolve_dataflow(
         )
         if structure.version == loaded_version:
             structure = replace(structure, data_loaded=loaded_at)
-        return structure, _TTL_SECONDS if loaded else _UNCONFIRMED_TTL_SECONDS
+        return structure, confirmed
 
     return _resolve((dataflow_id, version), read, refresh=refresh)
 
@@ -368,11 +395,11 @@ def discover_latest_version(dataflow_id: str, *, refresh: bool = False) -> str:
         ValueError: If the response lacks the dataflow or its key dimensions.
     """
 
-    def read(force_refresh: bool) -> tuple[DataflowStructure, float]:
+    def read(force_refresh: bool) -> tuple[DataflowStructure, bool]:
         structure = _read_structure(
             dataflow_id, LATEST_PUBLISHED, force_refresh=force_refresh
         )
-        return structure, _TTL_SECONDS
+        return structure, True
 
     return _resolve((dataflow_id, LATEST_PUBLISHED), read, refresh=refresh).version
 
