@@ -347,7 +347,8 @@ Typical cache sizes:
 - **HTTP cache**: 7 days (604800 seconds)
 - **DataFrame cache**: 7 days. Expired entries are deleted when a new one is written.
 - **New data**: The OECD can replace the data of a dataflow version. Its content constraint says when the data was loaded, is read once a day, and an HTTP response or DataFrame from before the load is fetched again. `clear_version_cache()` makes the next query read the constraint at once.
-- **Bulk files**: Configurable TTL (default: 90 days). An entry past its TTL is refetched on an online read. It is deleted the first time a process makes a bulk download call only when a newer copy of the same dataset is cached.
+- **Limit of new data**: CRS, CPA, and Multisystem are served from `sdmx.oecd.org/dcd-public`, whose edge cache keeps an answer for up to 30 days. A new version is found within a day, because the lookup also asks for the versions that could follow. Data the OECD replaces under the same version can be hidden for up to 30 days, until the edge entry expires, and neither `clear_cache()` nor `clear_version_cache()` gets past it. A local copy taken from the edge in that time lasts up to seven days more, unless `clear_cache()` removes it.
+- **Bulk files**: Configurable TTL (default: 90 days). An entry whose version token changed, or past its TTL, is refetched on an online read. For 30 days after its download an entry stays when the host's `Last-Modified` date is older than the entry's, since the host may then be offering an old copy. An expired entry is deleted only when a newer copy of the same dataset is cached, and then the first time a process makes a bulk download call.
 
 ### When Cache Is NOT Used
 

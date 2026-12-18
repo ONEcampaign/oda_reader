@@ -32,6 +32,7 @@ from oda_reader._cache.manager import (
     Kept,
     _payload_id,
     bulk_cache_manager,
+    offers_older_file,
 )
 from oda_reader._http_primitives import DEFAULT_HEADERS, _get_bulk_stream_session
 from oda_reader.common import (
@@ -60,6 +61,7 @@ from oda_reader.download.mirror import (
 )
 from oda_reader.download.query_builder import QueryBuilder
 from oda_reader.download.version_discovery import (
+    _version_numbers,
     discover_latest_version,
     resolve_dataflow,
 )
@@ -1118,7 +1120,7 @@ def _stream_to_file(
     ``_MAX_RETRY_AFTER_SECONDS`` is retried after that wait, within the same
     retry budget. Every other HTTP error and every Cloudflare challenge raises
     after one response, as does a throttling response that is out of retries
-    or asks for a longer wait; ``BulkDownloadHTTPError.retry_after`` carries
+    or asks for a longer wait. ``BulkDownloadHTTPError.retry_after`` carries
     the requested wait. ``bulk_download_parquet`` refreshes annotation
     metadata once after a 404 because that status can identify a stale
     annotation. Other HTTP errors and challenges leave the annotation cache
@@ -1133,10 +1135,10 @@ def _stream_to_file(
     retried.
 
     Returns:
-        The ``_response_validator`` of the response whose bytes were kept,
-        with that response's Last-Modified header, so a cache records the
-        version and publication date of the bytes it holds. ``None`` when
-        the response carried no validator.
+        A `Delivery` with the ``_response_validator`` of the response whose
+        bytes were kept and that response's Last-Modified header, so a cache
+        records the version and publication date of the bytes it holds.
+        ``None`` when the response carried no validator.
     """
     request_headers = {**DEFAULT_HEADERS, **headers}
     session = _get_bulk_stream_session()
@@ -1784,6 +1786,11 @@ def _ensure_cached_bulk_file(
 
     A probe that fails for any other reason leaves the mirror alone.
 
+    The edge cache of OECD's file host can answer with a file OECD has since
+    replaced, after the mirror delivered the new one. Unless *refresh* is
+    True, a cached copy stays for 30 days after its download while the probe
+    or the download offers an older file (`offers_older_file`).
+
     Args:
         url: The resolved bulk-file URL.
         probe: The version probe of *url*. Its token, if any, is the
@@ -1836,8 +1843,10 @@ def _ensure_cached_bulk_file(
             announced=announced,
             cache=(manager, key),
             release=release,
+            refresh=refresh,
         ),
         version=version,
+        last_modified=probe.last_modified,
         version_source="mirror" if stands_in else "host",
         url=url,
         flow_url=flow_url,
@@ -1880,6 +1889,7 @@ def _fetch_bulk_file(
     announced: str | None = None,
     cache: tuple[CacheManager, str] | None = None,
     release: str | None = None,
+    refresh: bool = False,
 ) -> Delivery | Kept | None:
     """Stream bulk file *url* into *path*, from the mirror if OECD refuses it.
 
@@ -1900,6 +1910,12 @@ def _fetch_bulk_file(
     damaged one, is replaced by a verified download of the mirror's copy.
     Without a cache, any copy the mirror holds will do.
 
+    With *cache*, bytes from OECD that are older than the cached copy
+    (`offers_older_file`) are discarded and that copy is kept, unless
+    *refresh* is True or the cached file is damaged. The record keeps its
+    download time and takes the discarded token as ``discarded_version``, so
+    the next call that offers that token downloads nothing.
+
     Args:
         url: The percent-encoded OECD URL.
         path: Where to write the bytes.
@@ -1910,6 +1926,7 @@ def _fetch_bulk_file(
         release: The annotation label's release id, or None to record no
             release. It names the bytes only when they carry *announced*,
             the token OECD's probe confirmed.
+        refresh: If True, take OECD's bytes whatever their date.
 
     Returns:
         A `Delivery` for the bytes written, ``None`` for an OECD download
@@ -1978,6 +1995,20 @@ def _fetch_bulk_file(
                 return Kept({**kept, **_hash_stamp(path)})
         _download_from_mirror(refusal, m, path, base=base)
         return fetched
+    if isinstance(validator, Delivery) and cache is not None and not refresh:
+        manager, key = cache
+        newer = _newer_cached_copy(manager, key, validator)
+        if newer is not None:
+            cached_path, record = newer
+            logger.info(
+                f"OECD served version {validator.version} of {url}, an older file "
+                "than the cached copy; keeping the cached copy."
+            )
+            _link_or_copy(cached_path, path)
+            return Kept(
+                {**record, "discarded_version": validator.version},
+                restart_age=False,
+            )
     if validator is None or release is None:
         return validator
     return replace(
@@ -1986,6 +2017,27 @@ def _fetch_bulk_file(
             validator.version, announced=announced, release=release
         ),
     )
+
+
+def _newer_cached_copy(
+    manager: CacheManager, key: str, delivered: Delivery
+) -> tuple[Path, dict[str, typing.Any]] | None:
+    """The sound file cached under *key* and its record, if newer than *delivered*.
+
+    `offers_older_file` decides. A damaged file does not count, so a download
+    can replace it.
+    """
+    found = manager.find_record(key=key)
+    if found is None or not offers_older_file(
+        found[2], delivered.version, delivered.last_modified
+    ):
+        return None
+    _key, path, record = found
+    try:
+        validate_payload_or_raise(path)
+    except (BulkPayloadCorruptError, FileNotFoundError):
+        return None
+    return path, record
 
 
 def _delivered_release(
@@ -2755,9 +2807,9 @@ def get_bulk_file_url_with_version(
     The version to query is determined as follows:
 
     1. If *latest_flow* is provided, try that version first, unless
-       *bypass_annotation_cache* is set: then discovery runs first and
-       *latest_flow* is the fallback, since the old version may still answer
-       with a retired file.
+       *bypass_annotation_cache* is set: then the newer of *latest_flow* and
+       the discovered version goes first and the other is the fallback, since
+       an old version may still answer with a retired file.
     2. If it fails (non-2xx, or the label isn't found), call
        :func:`~oda_reader.download.version_discovery.discover_latest_version`
        to obtain the authoritative latest version and retry once.
@@ -2851,13 +2903,14 @@ def _resolve_bulk_file_url(
 def _resolve_bulk_file(
     flow_url: str,
     label: str,
-    latest_flow: float | None = None,
+    latest_flow: float | str | None = None,
     *,
     bypass_annotation_cache: bool = False,
 ) -> tuple[str, str | None]:
     """Resolve an annotation label to its finalized URL and its label's release id.
 
-    As `_resolve_bulk_file_url`, which wraps it.
+    As `_resolve_bulk_file_url`, which wraps it. *latest_flow* may also be a
+    version string such as ``"1.10"``, which a float cannot hold.
 
     Returns:
         tuple[str, str | None]: The URL, and the ``vYYYYMMDD`` suffix the
@@ -2882,36 +2935,38 @@ def _resolve_bulk_file(
         url, release = result
         return _finalize_resolved_url(url), release
 
-    def _try_discovered() -> tuple[str, str | None] | None:
+    def _discover() -> str | None:
         if dataflow_id is None:
             return None
         try:
-            discovered_version = discover_latest_version(
-                dataflow_id, refresh=bypass_annotation_cache
-            )
-            return _try_version(discovered_version)
+            return discover_latest_version(dataflow_id, refresh=bypass_annotation_cache)
         except (ConnectionError, ValueError):
             logger.info("Version discovery failed; falling back to version scan.")
             return None
 
-    def _try_explicit() -> tuple[str, str | None] | None:
-        return None if latest_flow is None else _try_version(latest_flow)
+    def _candidates() -> typing.Iterator[str]:
+        """The versions to try, in order. Discovery runs only when reached."""
+        explicit = None if latest_flow is None else str(latest_flow)
+        if not bypass_annotation_cache:
+            if explicit is not None:
+                yield explicit
+            if (discovered := _discover()) is not None:
+                yield discovered
+            return
+        # A bypass means the caller's URL went stale. An older version may
+        # still answer 200 with the retired file, so the newer goes first.
+        # The discovered version can be the older one, since an edge cache
+        # can hold an old answer to `latest`.
+        known = {v for v in (explicit, _discover()) if v is not None}
+        yield from sorted(known, key=_version_numbers, reverse=True)
 
-    # A bypass means the caller's URL went stale. An explicit version may
-    # still answer 200 with the retired file, so discovery goes first and the
-    # explicit version is the fallback. Otherwise the explicit version leads.
-    attempts = (
-        (_try_discovered, _try_explicit)
-        if bypass_annotation_cache
-        else (_try_explicit, _try_discovered)
-    )
-    for attempt in attempts:
-        result = attempt()
+    for version in _candidates():
+        result = _try_version(version)
         if result is not None:
             return _finalize(result)
 
     # --- Step 3: fall back to a decrement scan from 2.0 ---
-    start = latest_flow if latest_flow is not None else 2.0
+    start = latest_flow if isinstance(latest_flow, int | float) else 2.0
     for i in range(10):
         scan_version = round(start - i * 0.1, 1)
         if scan_version <= 0:

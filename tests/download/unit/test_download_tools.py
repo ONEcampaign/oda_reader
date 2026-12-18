@@ -34,6 +34,7 @@ from oda_reader.download.download_tools import (
     _get_with_validated_redirects,
     _iter_csv_chunks,
     _parse_ext_resources,
+    _resolve_bulk_file,
     _safe_member_path,
     _save_or_return_parquet_files_from_content,
     _stream_to_file,
@@ -1099,7 +1100,7 @@ class TestGetBulkFileUrl:
 
     @pytest.mark.parametrize("discovery_works", [True, False])
     def test_bypass_discovers_before_explicit_version(self, mocker, discovery_works):
-        """A bypass tries the discovered version first; latest_flow is the fallback."""
+        """A bypass tries the discovered version first and latest_flow second."""
         old_url = RESOLVED_URL.replace(".parquet", "-retired.parquet")
         by_version = {
             "1.8": (200, _annotation_xml(LABEL, old_url), False),
@@ -1125,6 +1126,42 @@ class TestGetBulkFileUrl:
         )
 
         assert result == (RESOLVED_URL if discovery_works else old_url)
+
+    @pytest.mark.parametrize(
+        ("published", "expected"),
+        [
+            (("1.9", "1.10"), "v20261218"),
+            (("1.9",), "v20261006"),
+            (("1.2",), "v20261006"),
+        ],
+        ids=["newer-first", "newer-missing", "both-missing-scans"],
+    )
+    def test_bypass_tries_an_explicit_version_newer_than_the_discovered_one(
+        self, mocker, published, expected
+    ):
+        """An edge cache can answer `latest` with 1.9 after 1.10 is published."""
+        labels = {"1.10": "v20261218"}
+
+        def get(url, **_kwargs):
+            version = url.removeprefix(FLOW_URL)
+            if version not in published:
+                return 404, "Not found", False
+            label = f"{LABEL}-{labels.get(version, 'v20261006')}"
+            return 200, _annotation_xml(label, RESOLVED_URL), False
+
+        mocker.patch(
+            "oda_reader.download.download_tools._get_response_text", side_effect=get
+        )
+        mocker.patch(
+            "oda_reader.download.download_tools.discover_latest_version",
+            return_value="1.9",
+        )
+
+        resolved = _resolve_bulk_file(
+            FLOW_URL, LABEL, "1.10", bypass_annotation_cache=True
+        )
+
+        assert resolved == (RESOLVED_URL, expected)
 
     def test_annotation_cache_not_bypassed_by_default(self, mocker):
         """Without the flag, force_refresh stays False."""
@@ -1999,7 +2036,7 @@ class TestStreamToFileRetry:
     def test_truncated_download_retries_and_succeeds(
         self, mocker, tmp_path, validator, expected
     ):
-        """A truncated transfer is retried, and the validator of the kept attempt is returned."""
+        """A truncated transfer is retried, and the kept attempt's validator is returned."""
         mocker.patch("oda_reader.download.download_tools.time.sleep")
         mocker.patch("oda_reader.download.download_tools.API_RATE_LIMITER.wait")
         session = mocker.Mock()

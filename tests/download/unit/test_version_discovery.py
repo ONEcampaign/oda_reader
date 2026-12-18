@@ -378,12 +378,14 @@ class TestDataVersion:
         del payload["data"]["contentConstraints"][0]["validFrom"]
         http.return_value = (200, json.dumps(payload), False)
 
-        assert version_discovery._read_constraint(DAC1) == ("1.5", None)
+        loaded = version_discovery._loaded_data(DAC1, None, force_refresh=False)
+        assert loaded == (("1.5", None), True)
 
     def test_reads_the_highest_version_with_data(self, http):
         http.return_value = (200, _constraint("1.9", "1.10"), False)
 
-        assert version_discovery._read_constraint(DAC1) == ("1.10", DAC1_LOADED)
+        loaded = version_discovery._loaded_data(DAC1, None, force_refresh=False)
+        assert loaded == (("1.10", DAC1_LOADED), True)
 
     @pytest.mark.parametrize(
         "answer",
@@ -490,11 +492,12 @@ def test_latest_lookup_expires_after_one_day(
 
 
 @pytest.mark.unit
-def test_constraint_lookup_expires_after_one_day(temp_cache_dir):
+@pytest.mark.parametrize("version", [LATEST_PUBLISHED, "1.8"])
+def test_constraint_lookup_expires_after_one_day(temp_cache_dir, version):
     session = _http_primitives._get_http_session()
     url = (
         "https://sdmx.oecd.org/public/rest/contentconstraint/OECD.DCD.FSD"
-        "/CR_A_DSD_DAC1@DF_DAC1/latest"
+        f"/CR_A_DSD_DAC1@DF_DAC1/{version}"
     )
 
     assert get_url_expiration(url, session.settings.urls_expire_after) == 86400

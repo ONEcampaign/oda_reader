@@ -42,6 +42,7 @@ from oda_reader._cache.manager import (
     _payload_id,
     bulk_cache_manager,
     derived_files,
+    offers_older_file,
     stale_marker,
 )
 from oda_reader.download.download_tools import (
@@ -108,8 +109,9 @@ class ScannedTable:
         published: The file host's Last-Modified date (UTC) on the response
             that delivered these bytes, or for a copy from the bulk-file
             mirror the date OECD served it with, as the mirror's manifest
-            records it. It can differ from the date in `label_release`. ``None`` for a registered file, a file cached
-            before oda_reader recorded the header, or a response without one.
+            records it. It can differ from the date in `label_release`.
+            ``None`` for a registered file, a file cached before oda_reader
+            recorded the header, or a response without one.
     """
 
     path: Path
@@ -334,9 +336,12 @@ def release(
     hash is hashed once, which takes seconds for CRS. The cached copy online
     is the copy of the file at the URL OECD publishes now, the one `scan`
     would serve. A copy of a URL OECD has retired does not count. When the
-    host refuses the request with a Cloudflare challenge, a 403 or a 429,
-    the token from the bulk-file mirror's manifest, read without a download,
-    is returned if there is no cached copy, or if the cached copy is not the
+    host offers an older file than a cached copy downloaded in the last 30
+    days, its answer may come from an old copy of the file, so the cached
+    copy's token is returned, as `scan` serves that copy. When the host
+    refuses the request with a Cloudflare challenge, a 403 or a 429, the
+    token from the bulk-file mirror's manifest, read without a download, is
+    returned if there is no cached copy, or if the cached copy is not the
     mirror's copy and is no newer than it (the rule `scan` applies).
     Otherwise, and whenever the host sends no token for another reason, the
     cached copy's token is returned, as `scan` reports it. The mirror's
@@ -350,7 +355,9 @@ def release(
         dataset: ``"dac1"``, ``"dac2a"``, ``"dac2b"``, ``"crs"`` or
             ``"multisystem"``.
         cache_dir: A cache root for this call only, as in `scan`.
-        refresh: If True, bypass the cached dataflow annotations.
+        refresh: If True, bypass the cached dataflow annotations, and return
+            the host's token even when it offers an older file than the
+            cached copy, since ``scan(refresh=True)`` would download it.
         offline: If True, make no network request and return the token of
             the cached or registered copy.
 
@@ -382,11 +389,16 @@ def release(
         flow_url, label, bypass_annotation_cache=refresh
     )
     probe = _probe_bulk_file(url)
-    if probe.token is not None:
-        return probe.token
     # `scan` reads the record under the current URL's key, so a copy of a
     # URL OECD has since retired is not this dataset's cached copy here.
     key = _bulk_cache_key(url)
+    if probe.token is not None:
+        found = None if refresh else manager.find_record(key=key)
+        if found is not None and offers_older_file(
+            found[2], probe.token, probe.last_modified
+        ):
+            return _cached_release(manager, found, dataset=dataset, url=url)
+        return probe.token
     m = _mirror_file(url, base=base) if probe.refused and base is not None else None
     if m is not None and _mirror_token_stands_in(manager, key, m):
         warn_if_mirror_lags(m, label_release_id, url=url)
