@@ -133,7 +133,7 @@ class TestOfflineRead:
     def test_download_older_than_ttl_still_reads(self, no_sockets, mocker):
         mocker.patch(
             "oda_reader.download.download_tools._stream_to_file",
-            side_effect=lambda url, headers, path: _FRAME.to_parquet(path),
+            side_effect=lambda url, headers, path, **_: _FRAME.to_parquet(path),
         )
         with freeze_time("2026-01-01"):
             bulk_download_parquet(
@@ -178,7 +178,7 @@ class TestOfflineRead:
         else:
             mocker.patch(
                 "oda_reader.download.download_tools._stream_to_file",
-                side_effect=lambda url, headers, path: _FRAME.to_parquet(path),
+                side_effect=lambda url, headers, path, **_: _FRAME.to_parquet(path),
             )
             bulk_download_parquet(url=_SPACED_URL)
 
@@ -247,7 +247,7 @@ class TestOnlineReadOfRegisteredEntry:
             result = bulk_download_crs()
 
         pd.testing.assert_frame_equal(result, _FRAME)
-        probe.assert_called_once_with(_CRS_URL)
+        probe.assert_called_once()
         stream.assert_not_called()
 
     def test_new_token_downloads_the_republished_file(
@@ -260,7 +260,7 @@ class TestOnlineReadOfRegisteredEntry:
         )
         republished = pd.DataFrame({"donor_code": [9]})
 
-        def deliver(url, headers, path):
+        def deliver(url, headers, path, **_kwargs):
             republished.to_parquet(path)
             return "e2", "etag"
 
@@ -389,7 +389,7 @@ class TestRegisteredEntryLifetime:
         register_bulk_file(crs_parquet, url=_CRS_URL, version="e1")
         crs_parquet.unlink()
 
-        def serve_html(url, headers, path):
+        def serve_html(url, headers, path, **_kwargs):
             path.write_bytes(b"<html>")
 
         mocker.patch(

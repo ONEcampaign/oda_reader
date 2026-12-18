@@ -9,12 +9,15 @@ The OECD publishes a new dataflow version before it loads the version's data,
 and until then a data query for it answers 404. The dataflow's "actual"
 content constraint, ``{host}contentconstraint/OECD.DCD.FSD/CR_A_{dataflow_id}
 /latest``, names the dataflow version that has data and says when that data was
-loaded. On ``dcd-public`` an edge cache can hold an old answer to ``latest`` for
-30 days, so :func:`find_newest_constraint` also asks for the versions that could
-follow. A data query reads the version found. When the constraint cannot be read,
-it reads the last version known to have data, else the ``latest`` dataflow. Bulk
-files are listed in the annotations of the ``latest`` dataflow, whether or not its
-data is loaded.
+loaded. :func:`find_newest_constraint` reads it, and a data query reads the version
+it names. When the constraint cannot be read, the query reads the last version
+known to have data, else the ``latest`` dataflow. Bulk files are listed in the
+annotations of the ``latest`` dataflow, whether or not its data is loaded.
+:func:`read_latest_listing` returns them.
+
+The OECD's edge caches can hold an old answer to ``latest`` for 30 days.
+_http_primitives asks for both ``latest`` addresses past them, and raises
+``UnconfirmedAnswerError`` when an answer may still be an old copy.
 
 HTTP calls are made through the project's shared requests-cache session and
 are subject to the global rate limiter. Both come from _http_primitives to
@@ -25,15 +28,15 @@ import contextlib
 import json
 import logging
 import xml.etree.ElementTree as ET
-from collections.abc import Callable, Iterator
-from dataclasses import dataclass, replace
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from time import monotonic
-from typing import Any
+from typing import Any, cast
 
-from requests import RequestException
+from requests import RequestException, Response
 
-from oda_reader._http_primitives import get_response_text
+from oda_reader._http_primitives import Answer, UnconfirmedAnswerError, get_answer
 
 logger = logging.getLogger(__name__)
 
@@ -62,17 +65,33 @@ class DataflowStructure:
     data_loaded: datetime | None = None
 
 
+@dataclass(frozen=True)
+class DataflowListing(DataflowStructure):
+    """The newest version of a dataflow published, with the OECD's answer.
+
+    Attributes:
+        text: The SDMX-ML structure message the other attributes were read from.
+            Its annotations list the current bulk files.
+        made_at: When the OECD made that answer.
+    """
+
+    text: str = field(default="", repr=False)
+    made_at: datetime | None = field(default=None, repr=False, compare=False)
+
+
 _CONSTRAINT_ACCEPT = "application/vnd.sdmx.structure+json;version=1.0"
 
 # The version the OECD resolves to the newest one published.
 LATEST_PUBLISHED = "latest"
 
-# A lookup is repeated after a day, matching the HTTP cache expiry of the latest
-# version, so a long-lived process sees a new release or newly loaded data.
-_TTL_SECONDS = 86400
+# How old an answer in the HTTP cache may be, matching its expiry there.
+_HTTP_CACHE_DAY = timedelta(days=1)
 
-# How long a lookup stands when the OECD's answer did not say which version has
-# data.
+# How long a lookup stands in this process. It then reads the HTTP cache again, so
+# that a long-lived process sees a release little more than a day late.
+_TTL_SECONDS = 3600
+
+# How long a lookup stands when the OECD did not confirm it.
 _UNCONFIRMED_TTL_SECONDS = 300
 
 # In-process cache: (dataflow_id, requested version, LATEST_PUBLISHED, or None
@@ -145,119 +164,82 @@ def _loaded_version(
     return max(versions, key=_version_numbers), _utc(constraint.get("validFrom"))
 
 
-def _read_constraint(
-    dataflow_id: str,
-    version: str = LATEST_PUBLISHED,
+def _recency(dated: tuple[str, datetime | None]) -> tuple[tuple[int, ...], datetime]:
+    """Return a sort key that puts a newer version, then a later time, last."""
+    version, time = dated
+    return _version_numbers(version), time or datetime.min.replace(tzinfo=UTC)
+
+
+# What a failed request or an answer of another form raises.
+_UNREADABLE = (
+    RequestException,
+    ConnectionError,
+    ValueError,
+    KeyError,
+    TypeError,
+    AttributeError,
+)
+
+
+def _read_latest[T](
+    url: str,
+    headers: dict[str, str],
+    parse: Callable[[Answer], T],
     *,
-    force_refresh: bool = False,
-    newer_than: datetime | None = None,
-    only_if_cached: bool = False,
-) -> dict[str, Any] | None:
-    """Return one version of a dataflow's actual content constraint.
+    force_refresh: bool,
+) -> tuple[list[T], Exception | None]:
+    """Read a ``latest`` address, and say what is wrong with the answer.
+
+    Args:
+        url: The address.
+        headers: Headers to send.
+        parse: Turns an answer into the result, or raises one of `_UNREADABLE`.
+        force_refresh: If True, read past the HTTP cache.
 
     Returns:
-        The constraint, or ``None`` when *version* is explicit and has none,
-        which means it has no data. With *only_if_cached*, ``None`` also means
-        that the HTTP cache holds no answer.
-
-    Raises:
-        requests.RequestException: If the request fails.
-        ValueError: If the OECD answers with an error, names no dataflow
-            version, or returns another version than the explicit one asked for.
+        The results, and the error that leaves them unconfirmed. Without an error
+        the one result is the OECD's current answer. With one they are its
+        answer, if it gave a readable one, then the HTTP cache's, however old.
     """
-    url = (
-        f"{sdmx_rest_host(dataflow_id)}contentconstraint/{AGENCY_ID}"
-        f"/CR_A_{dataflow_id}/{version}"
-    )
-    status_code, text, _ = get_response_text(
-        url,
-        headers={"Accept": _CONSTRAINT_ACCEPT},
-        force_refresh=force_refresh,
-        newer_than=newer_than,
-        only_if_cached=only_if_cached,
-    )
-    explicit = version != LATEST_PUBLISHED
-    not_cached = only_if_cached and status_code == 504
-    if explicit and (status_code == 404 or not_cached):
-        return None
-    if status_code != 200:
-        raise ValueError(f"{url} answered HTTP {status_code}")
-    loaded = [
-        constraint
-        for constraint in json.loads(text)["data"]["contentConstraints"]
-        if constraint.get("type") == "Actual"
-        and _attached_versions(constraint, dataflow_id)
-    ]
-    if not loaded:
-        raise ValueError(f"{url} names no dataflow version")
-    newest = max(
-        loaded, key=lambda item: _version_numbers(_loaded_version(item, dataflow_id)[0])
-    )
-    if explicit and newest["version"] != version:
-        raise ValueError(f"{url} returned version {newest['version']}")
-    return newest
-
-
-def _search_constraints(
-    dataflow_id: str,
-    version: str | None,
-    *,
-    force_refresh: bool = False,
-    newer_than: datetime | None = None,
-    only_if_cached: bool = False,
-) -> Iterator[dict[str, Any]]:
-    """Yield the ``latest`` constraint, then each newer one found after it.
-
-    The edge cache of ``dcd-public`` can answer ``latest`` with a constraint up
-    to 30 days old. It stores no 404, so a version it has not served reaches the
-    OECD. The search asks for the next two minor versions, since the OECD can
-    skip one, and the next major version. It starts again from each one found
-    and ends when all three are missing. With an explicit *version* it asks for
-    that one alone, and only when ``latest`` names an older one.
-
-    Raises:
-        requests.RequestException, ValueError, KeyError, TypeError,
-        AttributeError: If an answer cannot be read. The constraints already
-            yielded stand, and a newer one may exist.
-    """
-    newest = _read_constraint(
-        dataflow_id,
-        force_refresh=force_refresh,
-        newer_than=newer_than,
-        only_if_cached=only_if_cached,
-    )
-    while newest is not None:
-        yield newest
-        if sdmx_rest_host(dataflow_id) != DCD_PUBLIC_REST_HOST:
-            return
-        numbers = _version_numbers(newest["version"])
-        major, minor = (*numbers, 0)[:2]
-        if version is None:
-            steps = [f"{major}.{minor + 1}", f"{major}.{minor + 2}", f"{major + 1}.0"]
-        else:
-            steps = [version] if _version_numbers(version) > numbers else []
-        found = (
-            _read_constraint(
-                dataflow_id,
-                step,
+    found: list[T] = []
+    problem: Exception | None = None
+    try:
+        try:
+            answer = get_answer(
+                url,
+                headers=headers,
                 force_refresh=force_refresh,
-                newer_than=newer_than,
-                only_if_cached=only_if_cached,
+                newer_than=datetime.now(UTC) - _HTTP_CACHE_DAY,
             )
-            for step in steps
-        )
-        newest = next((constraint for constraint in found if constraint), None)
+            if answer.from_cache and answer.status > 299:
+                # The OECD may have published it since the failure was cached.
+                answer = get_answer(url, headers=headers, force_refresh=True)
+        except UnconfirmedAnswerError as error:
+            problem = error
+            answer = Answer.of(cast(Response, error.response))
+        found.append(parse(answer))
+    except _UNREADABLE as error:
+        problem = error
+
+    if problem is not None:
+        with contextlib.suppress(*_UNREADABLE):
+            answer = get_answer(
+                url, headers=headers, force_refresh=False, only_if_cached=True
+            )
+            found.append(parse(answer))
+    return found, problem
 
 
 @dataclass(frozen=True)
 class ConstraintLookup:
-    """The newest actual content constraint found for a dataflow.
+    """The actual content constraint read for a dataflow.
 
     Attributes:
         constraint: The constraint as the OECD's SDMX-JSON holds it, with its
             ``version``, ``validFrom`` and ``annotations``. ``None`` when none
             could be read.
-        problem: Why the search ended early, or ``None`` when it ran to its end.
+        problem: Why a newer constraint may exist, or ``None`` when the OECD
+            gave its current answer.
     """
 
     constraint: dict[str, Any] | None
@@ -265,69 +247,62 @@ class ConstraintLookup:
 
     @property
     def confirmed(self) -> bool:
-        """Whether the OECD ruled out a newer constraint."""
+        """Whether the constraint is the OECD's current one."""
         return self.problem is None
 
 
 def find_newest_constraint(
-    dataflow_id: str, version: str | None = None, *, force_refresh: bool = False
+    dataflow_id: str, *, force_refresh: bool = False
 ) -> ConstraintLookup:
     """Find the actual content constraint of the newest version with data.
 
-    Reads ``CR_A_{dataflow_id}/latest``. On the ``dcd-public`` host, whose edge
-    cache can hold an old answer to it, the versions that could follow are asked
-    for as well, until the OECD answers 404 for the next two minor versions and
-    the next major one.
+    Reads ``CR_A_{dataflow_id}/latest``, past the OECD's edge cache.
 
-    The result is unconfirmed when a request fails or the answer is neither a
-    constraint nor, for a version that could follow, a 404. It then holds the
-    newest constraint found, by this search or in the HTTP cache, however old.
+    The result is unconfirmed when the request fails, the answer holds no
+    constraint, or the answer may be an old copy from the edge cache. It then
+    holds the newer of that answer and the one in the HTTP cache, however old.
     These failures are returned, not raised.
 
     Args:
         dataflow_id: The SDMX dataflow identifier, e.g. ``DSD_CRS@DF_CRS``.
-        version: An explicit dataflow version whose constraint is wanted. The
-            search then goes no further than that version, and the result may
-            belong to another one.
-        force_refresh: If ``True``, read past the HTTP cache. Otherwise answers
-            up to a day old are used.
+        force_refresh: If ``True``, read past the HTTP cache. Otherwise an answer
+            up to a day old is used.
 
     Returns:
-        ConstraintLookup: The constraint, and whether the search was confirmed.
+        ConstraintLookup: The constraint, and whether it is confirmed.
     """
-    unreadable = (RequestException, ValueError, KeyError, TypeError, AttributeError)
-    a_day_ago = datetime.now(UTC) - timedelta(seconds=_TTL_SECONDS)
-    newest = None
-    try:
-        for constraint in _search_constraints(
-            dataflow_id, version, force_refresh=force_refresh, newer_than=a_day_ago
-        ):
-            newest = constraint
-    except unreadable as error:
-        problem = repr(error)
-    else:
-        return ConstraintLookup(newest)
+    url = (
+        f"{sdmx_rest_host(dataflow_id)}contentconstraint/{AGENCY_ID}"
+        f"/CR_A_{dataflow_id}/{LATEST_PUBLISHED}"
+    )
 
-    last_known = None
-    with contextlib.suppress(*unreadable):
-        for constraint in _search_constraints(
-            dataflow_id, version, only_if_cached=True
-        ):
-            last_known = constraint
-    found = [constraint for constraint in (newest, last_known) if constraint]
+    def recency(constraint: dict[str, Any]) -> tuple[tuple[int, ...], datetime]:
+        return _recency(_loaded_version(constraint, dataflow_id))
+
+    def parse(answer: Answer) -> dict[str, Any]:
+        if answer.status != 200:
+            raise ValueError(f"{url} answered HTTP {answer.status}")
+        loaded = [
+            constraint
+            for constraint in json.loads(answer.text)["data"]["contentConstraints"]
+            if constraint.get("type") == "Actual"
+            and _attached_versions(constraint, dataflow_id)
+        ]
+        if not loaded:
+            raise ValueError(f"{url} names no dataflow version")
+        return max(loaded, key=recency)
+
+    found, problem = _read_latest(
+        url, {"Accept": _CONSTRAINT_ACCEPT}, parse, force_refresh=force_refresh
+    )
     return ConstraintLookup(
-        max(
-            found,
-            key=lambda item: _version_numbers(_loaded_version(item, dataflow_id)[0]),
-            default=None,
-        ),
-        problem,
+        max(found, key=recency, default=None),
+        None if problem is None else repr(problem),
     )
 
 
 def _loaded_data(
     dataflow_id: str,
-    version: str | None,
     *,
     force_refresh: bool,
     held: DataflowStructure | None = None,
@@ -338,7 +313,7 @@ def _loaded_data(
     resolved, has a data date, the result is at least as new as it. The version
     and date are ``None`` when no version is known to have data.
     """
-    lookup = find_newest_constraint(dataflow_id, version, force_refresh=force_refresh)
+    lookup = find_newest_constraint(dataflow_id, force_refresh=force_refresh)
     loaded = (
         None
         if lookup.constraint is None
@@ -348,22 +323,15 @@ def _loaded_data(
         known = [] if loaded is None else [loaded]
         if held is not None and held.data_loaded is not None:
             known.append((held.version, held.data_loaded))
-        loaded = max(
-            known,
-            key=lambda item: (
-                _version_numbers(item[0]),
-                item[1] or datetime.min.replace(tzinfo=UTC),
-            ),
-            default=None,
-        )
+        loaded = max(known, key=_recency, default=None)
         reading = (
             "the newest version published, which may have no data yet"
             if loaded is None
             else f"version {loaded[0]}, the last one known to have data"
         )
         logger.warning(
-            f"Could not read which version of dataflow '{dataflow_id}' has data: "
-            f"{lookup.problem}. Until it can be read, the latest version is {reading}."
+            f"Could not confirm which version of dataflow '{dataflow_id}' has data: "
+            f"{lookup.problem}. Until it is confirmed, the latest version is {reading}."
         )
     return loaded, lookup.confirmed
 
@@ -485,29 +453,80 @@ def _resolve(
     return structure
 
 
-def _read_structure(
-    dataflow_id: str, version: str, *, force_refresh: bool
+def _parse_metadata(
+    answer: Answer, dataflow_id: str, version: str
 ) -> DataflowStructure:
-    """Read a dataflow *version*, or ``"latest"`` for the newest one published."""
-    url = _build_metadata_url(dataflow_id, version)
-    status_code, text, from_cache = get_response_text(
-        url, headers={}, force_refresh=force_refresh
-    )
-    if from_cache and status_code > 299:
-        # The OECD may have published the version since the failure was cached.
-        status_code, text, _ = get_response_text(url, headers={}, force_refresh=True)
-
-    if status_code == 404 and version != LATEST_PUBLISHED:
+    """Read the answer to a lookup of a dataflow *version*, or raise its error."""
+    if answer.status == 404 and version != LATEST_PUBLISHED:
         raise ConnectionError(
             f"Dataflow '{dataflow_id}' has no version {version}. Omit "
             "dataflow_version to read the latest version."
         )
-    if status_code > 299:
+    if answer.status > 299:
         raise ConnectionError(
-            f"Metadata endpoint returned HTTP {status_code} for "
-            f"dataflow '{dataflow_id}' version {version}: {text[:200]}"
+            f"Metadata endpoint returned HTTP {answer.status} for "
+            f"dataflow '{dataflow_id}' version {version}: {answer.text[:200]}"
         )
-    return _parse_dataflow_structure(text, dataflow_id)
+    return _parse_dataflow_structure(answer.text, dataflow_id)
+
+
+def _read_structure(
+    dataflow_id: str, version: str, *, force_refresh: bool
+) -> DataflowStructure:
+    """Read an explicit *version* of a dataflow."""
+    url = _build_metadata_url(dataflow_id, version)
+    answer = get_answer(url, headers={}, force_refresh=force_refresh)
+    if answer.from_cache and answer.status > 299:
+        # The OECD may have published the version since the failure was cached.
+        answer = get_answer(url, headers={}, force_refresh=True)
+    return _parse_metadata(answer, dataflow_id, version)
+
+
+def _read_listing(
+    dataflow_id: str, *, force_refresh: bool, held: DataflowListing | None = None
+) -> tuple[DataflowListing, bool]:
+    """Read the newest version published, and say if the OECD confirmed it.
+
+    An unconfirmed result is logged. It is the newest of the OECD's answer,
+    *held*, which this process last resolved, and the HTTP cache's answer. It has
+    the highest version, and of one version the answer the OECD made last.
+
+    Raises:
+        requests.RequestException, ConnectionError, ValueError: If the OECD's
+            answer cannot be read and no earlier one is known.
+    """
+
+    def parse(answer: Answer) -> DataflowListing:
+        structure = _parse_metadata(answer, dataflow_id, LATEST_PUBLISHED)
+        return DataflowListing(
+            structure.dataflow_id,
+            structure.version,
+            structure.dimensions,
+            text=answer.text,
+            made_at=answer.made_at,
+        )
+
+    found, problem = _read_latest(
+        _build_metadata_url(dataflow_id, LATEST_PUBLISHED),
+        {},
+        parse,
+        force_refresh=force_refresh,
+    )
+    if problem is None:
+        return found[0], True
+    if held is not None:
+        found.append(held)
+    if not found:
+        raise problem
+    newest = max(
+        found, key=lambda listing: _recency((listing.version, listing.made_at))
+    )
+    logger.warning(
+        f"Could not confirm the latest version of dataflow '{dataflow_id}': "
+        f"{problem!r}. Until it is confirmed, the latest version is "
+        f"{newest.version}, the newest one known."
+    )
+    return newest, False
 
 
 def resolve_dataflow(
@@ -518,9 +537,9 @@ def resolve_dataflow(
     The latest version is the newest one with data. A version the OECD has
     published but not yet loaded is passed over until its data is there.
 
-    Results are cached in-process by ``(dataflow_id, version)`` for one day. The
+    Results are cached in-process by ``(dataflow_id, version)`` for one hour. The
     HTTP cache keeps the lookup of the version with data for one day and that of
-    a version's structure for seven. When the OECD does not say which version
+    a version's structure for seven. When the OECD does not confirm which version
     has data, the last one known to have it is used, else the newest published,
     and the OECD is asked again after five minutes. Call
     :func:`clear_version_cache` to see a release published within the day.
@@ -547,15 +566,20 @@ def resolve_dataflow(
     def read(force_refresh: bool) -> tuple[DataflowStructure, bool]:
         held = _structure_cache[key][0] if key in _structure_cache else None
         loaded, confirmed = _loaded_data(
-            dataflow_id, version, force_refresh=force_refresh, held=held
+            dataflow_id, force_refresh=force_refresh, held=held
         )
         loaded_version, loaded_at = loaded or (None, None)
         wanted = version or loaded_version or LATEST_PUBLISHED
         if not confirmed and held is not None and held.version == wanted:
             structure = held
+        elif wanted == LATEST_PUBLISHED:
+            structure, listed = _read_listing(dataflow_id, force_refresh=force_refresh)
+            confirmed = confirmed and listed
         else:
+            # The structure of a version does not change, so when the OECD is not
+            # answering, the HTTP cache's is as good.
             structure = _read_structure(
-                dataflow_id, wanted, force_refresh=force_refresh
+                dataflow_id, wanted, force_refresh=force_refresh and confirmed
             )
         if structure.version == loaded_version:
             structure = replace(structure, data_loaded=loaded_at)
@@ -564,33 +588,53 @@ def resolve_dataflow(
     return _resolve(key, read, refresh=refresh)
 
 
-def discover_latest_version(dataflow_id: str, *, refresh: bool = False) -> str:
-    """Return the latest version of a dataflow the OECD has published.
+def read_latest_listing(dataflow_id: str, *, refresh: bool = False) -> DataflowListing:
+    """Read the newest version of a dataflow the OECD has published.
 
-    The annotations of this version list the current bulk files. Its data may
-    not be loaded for queries yet. :func:`resolve_dataflow` returns the version
-    to query.
+    Its annotations list the current bulk files. Its data may not be loaded for
+    queries yet. :func:`resolve_dataflow` returns the version to query.
+
+    The answer is cached in-process for one hour and in the HTTP cache for one
+    day. When the OECD does not confirm it, the newest one known is returned with
+    a warning, and the OECD is asked again after five minutes.
 
     Args:
         dataflow_id: The SDMX dataflow identifier, e.g. ``DSD_DAC1@DF_DAC1``.
-        refresh: If ``True``, bypass the cached latest version, as in
+        refresh: If ``True``, bypass the cached answers, as in
             :func:`resolve_dataflow`.
 
     Returns:
-        str: The latest version string, e.g. ``"1.7"``.
+        DataflowListing: The version, its dimension IDs, and the text of the
+        answer they were read from.
 
     Raises:
-        ConnectionError: If the metadata endpoint returns a non-2xx status.
-        ValueError: If the response lacks the dataflow or its key dimensions.
+        ConnectionError: If the metadata endpoint returns a non-2xx status and
+            no earlier answer is known.
+        ValueError: If the response lacks the dataflow or its key dimensions and
+            no earlier answer is known.
     """
+    key = (dataflow_id, LATEST_PUBLISHED)
 
     def read(force_refresh: bool) -> tuple[DataflowStructure, bool]:
-        structure = _read_structure(
-            dataflow_id, LATEST_PUBLISHED, force_refresh=force_refresh
+        held = _structure_cache[key][0] if key in _structure_cache else None
+        return _read_listing(
+            dataflow_id,
+            force_refresh=force_refresh,
+            held=cast(DataflowListing | None, held),
         )
-        return structure, True
 
-    return _resolve((dataflow_id, LATEST_PUBLISHED), read, refresh=refresh).version
+    return cast(DataflowListing, _resolve(key, read, refresh=refresh))
+
+
+def discover_latest_version(dataflow_id: str, *, refresh: bool = False) -> str:
+    """Return the latest version of a dataflow the OECD has published.
+
+    Arguments, caching and errors are those of :func:`read_latest_listing`.
+
+    Returns:
+        str: The latest version string, e.g. ``"1.7"``.
+    """
+    return read_latest_listing(dataflow_id, refresh=refresh).version
 
 
 def clear_version_cache() -> None:
@@ -599,9 +643,7 @@ def clear_version_cache() -> None:
     After the call, the next lookup of each dataflow and version reaches the
     OECD, whether or not this process resolved it before. Later lookups use
     the caches as usual. Call this to see a new dataflow version, or data the
-    OECD has loaded, within the day. Data loaded again under the same version of
-    a ``dcd-public`` dataflow (CRS, CPA, Multisystem) can stay hidden for up to
-    30 days by the OECD's edge cache, which this does not clear.
+    OECD has loaded, within the day.
 
     Example:
         >>> from oda_reader import clear_version_cache

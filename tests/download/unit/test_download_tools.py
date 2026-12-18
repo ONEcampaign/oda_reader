@@ -5,6 +5,7 @@ import io
 import logging
 import warnings
 import zipfile
+from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import pandas as pd
@@ -17,6 +18,7 @@ from oda_reader import BulkDownloadChallengeError as PublicBulkDownloadChallenge
 from oda_reader import aiddata, crdf
 from oda_reader._cache.lease import release_lease, take_lease
 from oda_reader._cache.manager import CacheEntry, CacheManager, Delivery
+from oda_reader._http_primitives import UnconfirmedAnswerError
 from oda_reader._logging import _warn_once
 from oda_reader.common import get_data_from_api
 from oda_reader.crdf import download_crdf_file
@@ -43,7 +45,7 @@ from oda_reader.download.download_tools import (
     get_bulk_file_url,
     get_bulk_file_url_with_version,
 )
-from oda_reader.download.version_discovery import DataflowStructure
+from oda_reader.download.version_discovery import DataflowListing, DataflowStructure
 from oda_reader.exceptions import (
     BulkDownloadChallengeError,
     BulkDownloadHTTPError,
@@ -110,26 +112,38 @@ class TestDownloadWithMocks:
             ],
         )
 
-        assert get_data_from_api("https://example.com/data") == sample_csv_response
+        loaded = datetime(2026, 10, 8, tzinfo=UTC)
+        url = "https://example.com/data"
+        assert get_data_from_api(url, newer_than=loaded) == sample_csv_response
         assert mock_get_response.call_args.kwargs["force_refresh"] is True
+        assert mock_get_response.call_args.kwargs["newer_than"] == loaded
 
     def test_get_data_from_api_not_set_retries_on_dcd_public(
         self, mocker, sample_csv_response
     ):
-        """A 500 naming an unset dataflow retries once on the dcd-public host."""
+        """A 500 naming an unset dataflow retries once on the dcd-public host.
+
+        An old copy of that 500 does not make the second answer old.
+        """
+        refusal = requests.Response()
+        refusal.status_code = 500
+        refusal._content = b"Dataflow DF_CRS is not set to public"
+        loaded = datetime(2026, 10, 8, tzinfo=UTC)
         mock_get_response = mocker.patch(
             "oda_reader.common._get_response_text",
             side_effect=[
-                (500, "Dataflow DF_CRS is not set to public", False),
+                UnconfirmedAnswerError(response=refusal),
                 (200, sample_csv_response, False),
             ],
         )
 
         result = get_data_from_api(
-            "https://sdmx.oecd.org/public/rest/data/OECD.DCD.FSD,DSD_CRS@DF_CRS,1.6/all"
+            "https://sdmx.oecd.org/public/rest/data/OECD.DCD.FSD,DSD_CRS@DF_CRS,1.6/all",
+            newer_than=loaded,
         )
 
         assert result == sample_csv_response
+        assert mock_get_response.call_args_list[1].kwargs["newer_than"] == loaded
         assert mock_get_response.call_args_list[1].args[0] == (
             "https://sdmx.oecd.org/dcd-public/rest/data/OECD.DCD.FSD,DSD_CRS@DF_CRS,1.6/all"
         )
@@ -958,6 +972,11 @@ def _annotation_xml(label_with_suffix: str, url: str) -> str:
     )
 
 
+def _listing(version: str, xml: str) -> DataflowListing:
+    """The newest listing of the CRS dataflow, as `read_latest_listing` returns it."""
+    return DataflowListing("DSD_CRS@DF_CRS", version, ("DONOR",), text=xml)
+
+
 @pytest.mark.unit
 def test_get_bulk_file_id_raises_runtime_error():
     """The retired get_bulk_file_id always raises, pointing at get_bulk_file_url."""
@@ -994,7 +1013,7 @@ class TestGetBulkFileUrl:
             ),
         )
         mock_discover = mocker.patch(
-            "oda_reader.download.download_tools.discover_latest_version",
+            "oda_reader.download.download_tools.read_latest_listing",
         )
 
         result = get_bulk_file_url(FLOW_URL, LABEL, latest_flow=1.6)
@@ -1003,31 +1022,27 @@ class TestGetBulkFileUrl:
         mock_discover.assert_not_called()
 
     def test_discovery_succeeds_when_no_explicit_version(self, mocker):
-        """When latest_flow=None, discovery is used and succeeds."""
+        """When latest_flow=None, the newest listing's own text names the file."""
+        numbered = mocker.patch("oda_reader.download.download_tools._get_response_text")
         mocker.patch(
-            "oda_reader.download.download_tools._get_response_text",
-            return_value=(200, _annotation_xml(LABEL, RESOLVED_URL), False),
-        )
-        mocker.patch(
-            "oda_reader.download.download_tools.discover_latest_version",
-            return_value="1.7",
+            "oda_reader.download.download_tools.read_latest_listing",
+            return_value=_listing("1.7", _annotation_xml(LABEL, RESOLVED_URL)),
         )
 
         result = get_bulk_file_url(FLOW_URL, LABEL)
+
         assert result == RESOLVED_URL
+        numbered.assert_not_called()
 
     def test_explicit_version_fails_then_discovery_rescues(self, mocker):
         """When explicit version fails, discovery finds a working version."""
         mocker.patch(
             "oda_reader.download.download_tools._get_response_text",
-            side_effect=[
-                (404, "Not found", False),  # explicit version fails
-                (200, _annotation_xml(LABEL, RESOLVED_URL), False),  # discovered works
-            ],
+            return_value=(404, "Not found", False),
         )
         mocker.patch(
-            "oda_reader.download.download_tools.discover_latest_version",
-            return_value="1.7",
+            "oda_reader.download.download_tools.read_latest_listing",
+            return_value=_listing("1.7", _annotation_xml(LABEL, RESOLVED_URL)),
         )
 
         result = get_bulk_file_url(FLOW_URL, LABEL, latest_flow=1.8)
@@ -1043,7 +1058,7 @@ class TestGetBulkFileUrl:
             side_effect=responses,
         )
         mocker.patch(
-            "oda_reader.download.download_tools.discover_latest_version",
+            "oda_reader.download.download_tools.read_latest_listing",
             side_effect=ConnectionError("metadata endpoint down"),
         )
 
@@ -1057,7 +1072,7 @@ class TestGetBulkFileUrl:
             return_value=(404, "Not found", False),
         )
         mocker.patch(
-            "oda_reader.download.download_tools.discover_latest_version",
+            "oda_reader.download.download_tools.read_latest_listing",
             side_effect=ConnectionError("metadata endpoint down"),
         )
 
@@ -1088,8 +1103,8 @@ class TestGetBulkFileUrl:
         )
 
         mocker.patch(
-            "oda_reader.download.download_tools.discover_latest_version",
-            return_value="1.6",
+            "oda_reader.download.download_tools.read_latest_listing",
+            return_value=_listing("1.5", ""),
         )
 
         get_bulk_file_url(
@@ -1102,22 +1117,18 @@ class TestGetBulkFileUrl:
     def test_bypass_discovers_before_explicit_version(self, mocker, discovery_works):
         """A bypass tries the discovered version first and latest_flow second."""
         old_url = RESOLVED_URL.replace(".parquet", "-retired.parquet")
-        by_version = {
-            "1.8": (200, _annotation_xml(LABEL, old_url), False),
-            "1.9": (200, _annotation_xml(LABEL, RESOLVED_URL), False),
-        }
         mocker.patch(
             "oda_reader.download.download_tools._get_response_text",
-            side_effect=lambda url, **_: by_version[url.removeprefix(FLOW_URL)],
+            return_value=(200, _annotation_xml(LABEL, old_url), False),
         )
         if discovery_works:
             mocker.patch(
-                "oda_reader.download.download_tools.discover_latest_version",
-                return_value="1.9",
+                "oda_reader.download.download_tools.read_latest_listing",
+                return_value=_listing("1.9", _annotation_xml(LABEL, RESOLVED_URL)),
             )
         else:
             mocker.patch(
-                "oda_reader.download.download_tools.discover_latest_version",
+                "oda_reader.download.download_tools.read_latest_listing",
                 side_effect=ConnectionError("metadata endpoint down"),
             )
 
@@ -1139,22 +1150,28 @@ class TestGetBulkFileUrl:
     def test_bypass_tries_an_explicit_version_newer_than_the_discovered_one(
         self, mocker, published, expected
     ):
-        """An edge cache can answer `latest` with 1.9 after 1.10 is published."""
-        labels = {"1.10": "v20261218"}
+        """An unconfirmed listing can be 1.9's after 1.10 is published.
+
+        A label that neither version lists comes from an older one.
+        """
+
+        def page(version):
+            if version not in published:
+                return ""
+            release = "v20261218" if version == "1.10" else "v20261006"
+            return _annotation_xml(f"{LABEL}-{release}", RESOLVED_URL)
 
         def get(url, **_kwargs):
             version = url.removeprefix(FLOW_URL)
-            if version not in published:
-                return 404, "Not found", False
-            label = f"{LABEL}-{labels.get(version, 'v20261006')}"
-            return 200, _annotation_xml(label, RESOLVED_URL), False
+            assert version != "1.9", "the listing already holds this version"
+            return 200, page(version), False
 
         mocker.patch(
             "oda_reader.download.download_tools._get_response_text", side_effect=get
         )
         mocker.patch(
-            "oda_reader.download.download_tools.discover_latest_version",
-            return_value="1.9",
+            "oda_reader.download.download_tools.read_latest_listing",
+            return_value=_listing("1.9", page("1.9")),
         )
 
         resolved = _resolve_bulk_file(
@@ -1206,18 +1223,14 @@ class TestGetBulkFileUrl:
         url, version = get_bulk_file_url_with_version(FLOW_URL, LABEL, latest_flow=1.6)
 
         assert (url, version) == (RESOLVED_URL, expected)
-        probe.assert_called_once_with(RESOLVED_URL)
+        assert probe.call_args.args == (RESOLVED_URL,)
 
     @pytest.mark.parametrize("bypass", [False, True])
     def test_bypass_reaches_version_discovery(self, mocker, bypass):
         """A bypassed annotation lookup also bypasses the cached latest version."""
-        mocker.patch(
-            "oda_reader.download.download_tools._get_response_text",
-            return_value=(200, _annotation_xml(LABEL, RESOLVED_URL), False),
-        )
         discover = mocker.patch(
-            "oda_reader.download.download_tools.discover_latest_version",
-            return_value="1.7",
+            "oda_reader.download.download_tools.read_latest_listing",
+            return_value=_listing("1.7", _annotation_xml(LABEL, RESOLVED_URL)),
         )
 
         get_bulk_file_url(FLOW_URL, LABEL, bypass_annotation_cache=bypass)
@@ -2270,7 +2283,7 @@ class TestStaleAnnotationRecovery:
         fresh_url = "https://sdmx.oecd.org/fresh.zip"
         calls: list[str] = []
 
-        def fake_stream(url: str, headers: dict, path) -> None:
+        def fake_stream(url: str, headers: dict, path, **_kwargs) -> None:
             calls.append(url)
             if url == stale_url:
                 raise BulkDownloadHTTPError(status_code=404, url=url, body="gone")
@@ -2416,7 +2429,7 @@ class TestBareParquetExtractionViaBulkDownload:
     def test_whole_frame_mode(self, mocker):
         mocker.patch(
             "oda_reader.download.download_tools._stream_to_file",
-            side_effect=lambda url, headers, path: _write_tiny_parquet(path),
+            side_effect=lambda url, headers, path, **_: _write_tiny_parquet(path),
         )
 
         result = bulk_download_parquet(
@@ -2430,7 +2443,7 @@ class TestBareParquetExtractionViaBulkDownload:
     def test_save_to_path_mode(self, mocker, tmp_path):
         mocker.patch(
             "oda_reader.download.download_tools._stream_to_file",
-            side_effect=lambda url, headers, path: _write_tiny_parquet(path),
+            side_effect=lambda url, headers, path, **_: _write_tiny_parquet(path),
         )
         dest = tmp_path / "out_dir"
 
@@ -2448,7 +2461,7 @@ class TestBareParquetExtractionViaBulkDownload:
     def test_as_iterator_mode(self, mocker):
         mocker.patch(
             "oda_reader.download.download_tools._stream_to_file",
-            side_effect=lambda url, headers, path: _write_tiny_parquet(path),
+            side_effect=lambda url, headers, path, **_: _write_tiny_parquet(path),
         )
 
         result = bulk_download_parquet(
@@ -2484,7 +2497,7 @@ class TestVersionThreadedInvalidation:
         fetch_count = {"n": 0}
         served = {"version": "v20260803"}
 
-        def fake_stream(url_, headers, path):
+        def fake_stream(url_, headers, path, **_kwargs):
             fetch_count["n"] += 1
             _write_tiny_parquet(path)
             return served["version"], "etag"
@@ -2557,7 +2570,7 @@ class TestVersionThreadedInvalidation:
 
         fetch_count = {"n": 0}
 
-        def fake_stream(url_, headers, path):
+        def fake_stream(url_, headers, path, **_kwargs):
             fetch_count["n"] += 1
             _write_tiny_parquet(path)
 
@@ -2601,7 +2614,7 @@ class TestVersionThreadedInvalidation:
 
         fetch_count = {"n": 0}
 
-        def fake_stream(url_, headers, path):
+        def fake_stream(url_, headers, path, **_kwargs):
             fetch_count["n"] += 1
             if fetch_count["n"] > 1:
                 raise ConnectionError("host offline")
@@ -2650,7 +2663,7 @@ class TestLazyIteratorCorruptionEviction:
 
         fetch_count = {"n": 0}
 
-        def fake_stream(url_, headers, path):
+        def fake_stream(url_, headers, path, **_kwargs):
             fetch_count["n"] += 1
             _write_tiny_parquet(path)
 
@@ -2701,7 +2714,7 @@ class TestLazyIteratorCorruptionEviction:
         )
         mocker.patch(
             "oda_reader.download.download_tools._stream_to_file",
-            side_effect=lambda url_, headers, path: _write_tiny_parquet(path),
+            side_effect=lambda url_, headers, path, **_: _write_tiny_parquet(path),
         )
         mocker.patch.object(
             pq.ParquetFile,
@@ -2739,7 +2752,7 @@ class TestLazyIteratorCorruptionEviction:
 
         fetch_count = {"n": 0}
 
-        def fake_stream(url_, headers, path):
+        def fake_stream(url_, headers, path, **_kwargs):
             fetch_count["n"] += 1
             buf = io.BytesIO()
             with zipfile.ZipFile(buf, "w") as z:

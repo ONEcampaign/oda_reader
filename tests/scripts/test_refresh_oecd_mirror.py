@@ -23,6 +23,7 @@ from pathlib import Path
 import pytest
 
 from oda_reader._cache.manager import Delivery
+from oda_reader._http_primitives import Answer
 from oda_reader.download import version_discovery
 from oda_reader.download.download_tools import (
     BULK_DATASETS,
@@ -260,8 +261,8 @@ class FakeFile:
     # Whether the download ends in a 429 after `_stream_to_file`'s own retries.
     throttled: bool = False
     last_modified: str | None = None  # the Last-Modified header OECD sends
-    # The token and body the file server's edge cache holds for the plain URL.
-    # Any other address is answered from the fields above.
+    # The token and body the file server's edge cache holds. A request stamped to
+    # the second is answered from the fields above.
     edge_copy: tuple[str, bytes] | None = None
 
 
@@ -269,18 +270,13 @@ class FakeFile:
 class FakeOecd:
     files: dict[str, FakeFile]
     downloads: list[str]
-    # Every URL the refresher requested, on the SDMX API and the file server,
-    # the latter without the parameter that gets past its edge cache.
+    # Every URL the refresher requested, on the SDMX API and the file server.
     requests: list[str]
-    # Every address requested from the file server, as sent.
-    addresses: list[str]
+    # The stamp of each request to the file server, which gets it past the edge.
+    stamps: list[str]
     # Each dataflow's actual content constraint, by dataflow id.
     releases: dict[str, refresher._Release]
-    # The release the edge cache answers `latest` with, where it is not the
-    # current one, by dataflow id.
-    edge_latest: dict[str, refresher._Release]
-    # The status the SDMX API answers a constraint request with, by dataflow id
-    # for every request or by "<dataflow id>/<version>" for one.
+    # The status the SDMX API answers a constraint request with, by dataflow id.
     constraint_status: dict[str, int]
     # Each wait before a retry of a refused request, in seconds.
     sleeps: list[float]
@@ -320,8 +316,7 @@ def oecd(monkeypatch):
     downloads: list[str] = []
     requests: list[str] = []
     releases = {_dataflow(name): _CURRENT for name in BULK_DATASETS}
-    addresses: list[str] = []
-    edge_latest: dict[str, refresher._Release] = {}
+    stamps: list[str] = []
     constraint_status: dict[str, int] = {}
     sleeps: list[float] = []
     clock = [0.0]
@@ -336,31 +331,25 @@ def oecd(monkeypatch):
         name = next(n for n, a in BULK_DATASETS.items() if a == (flow_url, label))
         return files[name].url, files[name].release
 
-    def get_response_text(
+    def get_answer(
         url, headers, *, force_refresh, newer_than=None, only_if_cached=False
     ):
         """The SDMX API's answer to a content constraint request."""
         if only_if_cached:
-            return 504, "", False
+            return Answer(504, "", False, _T0)
         # Only the lookup's fallback, after a failed request, may read a cache.
         assert force_refresh or url in requests
         requests.append(url)
-        constraint_id, version = url.split("/")[-2:]
+        constraint_id = url.split("/")[-2]
         dataflow_id = constraint_id.removeprefix("CR_A_")
         assert url == (
             f"{sdmx_rest_host(dataflow_id)}contentconstraint/OECD.DCD.FSD/"
-            f"{constraint_id}/{version}"
+            f"{constraint_id}/latest"
         )
-        status = constraint_status.get(
-            f"{dataflow_id}/{version}", constraint_status.get(dataflow_id, 200)
-        )
+        status = constraint_status.get(dataflow_id, 200)
         if status != 200:
-            return status, "<error/>", False
+            return Answer(status, "<error/>", False, _T0)
         release = releases[dataflow_id]
-        if version == "latest":
-            release = edge_latest.get(dataflow_id, release)
-        elif version != release.version:
-            return 404, "", False
         urn = "urn:sdmx:org.sdmx.infomodel.datastructure.Dataflow=OECD.DCD.FSD"
         constraint = {
             "id": constraint_id,
@@ -376,19 +365,18 @@ def oecd(monkeypatch):
             ],
         }
         body = {"data": {"contentConstraints": [constraint]}}
-        return 200, json.dumps(body), False
+        return Answer(200, json.dumps(body), False, _T0)
 
-    def ask_file_server(address):
-        """The plain URL of *address*, its file, and the edge's copy if it has one."""
-        url = address.partition("?refresh=")[0]
+    def ask_file_server(url, stamp):
+        """The file at *url*, and the edge's copy if it has one."""
         requests.append(url)
-        addresses.append(address)
+        stamps.append(stamp)
         f = by_url[url]
-        return url, f, f.edge_copy if address == url else None
+        # Only a stamp to the second is sure to have no copy at the edge.
+        return f, f.edge_copy if len(stamp) < 14 else None
 
-    def stream(address, headers, path, **kwargs):
-        assert not kwargs, "the refresher must use the OECD validator"
-        url, f, edge_copy = ask_file_server(address)
+    def stream(url, headers, path, *, stamp):
+        f, edge_copy = ask_file_server(url, stamp)
         downloads.append(url)
         if f.throttled:
             raise BulkDownloadHTTPError(status_code=429, url=url, body="")
@@ -411,8 +399,8 @@ def oecd(monkeypatch):
             return None
         return Delivery(f.served or f.probe, "etag", f.last_modified)
 
-    def probe(address):
-        _url, f, edge_copy = ask_file_server(address)
+    def probe(url, *, stamp):
+        f, edge_copy = ask_file_server(url, stamp)
         if f.refusals or f.probe_refused:
             clock[0] += f.refusal_seconds
         if f.refusals:
@@ -426,7 +414,7 @@ def oecd(monkeypatch):
             return BulkProbe(None)
         return BulkProbe((f.probe, "etag"), last_modified=f.last_modified)
 
-    monkeypatch.setattr(version_discovery, "get_response_text", get_response_text)
+    monkeypatch.setattr(version_discovery, "get_answer", get_answer)
     monkeypatch.setattr(refresher, "_resolve_bulk_file", resolve)
     monkeypatch.setattr(refresher, "_probe_bulk_file", probe)
     monkeypatch.setattr(refresher, "_stream_to_file", stream)
@@ -445,9 +433,8 @@ def oecd(monkeypatch):
         files=files,
         downloads=downloads,
         requests=requests,
-        addresses=addresses,
+        stamps=stamps,
         releases=releases,
-        edge_latest=edge_latest,
         constraint_status=constraint_status,
         sleeps=sleeps,
     )
@@ -1545,9 +1532,8 @@ def test_accept_file_is_refused_outside_a_refresh_of_named_datasets(
     assert "--accept-file" in capsys.readouterr().err.splitlines()[-1]
 
 
-def test_release_is_found_behind_an_old_latest_with_one_read_per_dataflow(oecd, capsys):
+def test_release_is_read_once_per_dataflow(oecd, capsys):
     s3 = FakeS3()
-    oecd.edge_latest[_dataflow("crs")] = _PREVIOUS
 
     # Both datasets are files of the CRS dataflow.
     assert _run(s3, "crs", "crs-reduced") == []
@@ -1558,14 +1544,13 @@ def test_release_is_found_behind_an_old_latest_with_one_read_per_dataflow(oecd, 
         "crs-reduced": _CURRENT.dump(),
     }
     reads = [url for url in oecd.requests if "/contentconstraint/" in url]
-    assert len(reads) == len(set(reads))
+    assert len(reads) == 1
 
 
 @pytest.mark.parametrize(
     ("fault", "problem"),
     [
         ("server error", "HTTP 500"),
-        ("search cut short", "HTTP 429"),
         ("no validFrom", "validFrom None"),
     ],
 )
@@ -1577,10 +1562,6 @@ def test_failed_release_read_fails_the_dataset_before_the_file_server(
     dataflow_id = _dataflow("crs")
     if fault == "server error":
         oecd.constraint_status[dataflow_id] = 500
-    elif fault == "search cut short":
-        # `latest` names the confirmed release, and OECD does not say whether
-        # 1.8 exists.
-        oecd.constraint_status[f"{dataflow_id}/1.8"] = 429
     else:
         oecd.publish("crs", dataclasses.replace(_CURRENT, valid_from=None))
 
@@ -1604,17 +1585,13 @@ def test_new_file_behind_the_edge_copy_is_stored_under_the_plain_url(oecd):
 
     assert _run(s3, "crs") == []
 
-    assert oecd.addresses == [f"{url}?refresh={int(_RUN_AT.timestamp())}"] * 3
+    # The two probes and the download ask for one address.
+    assert len(oecd.stamps) == 3
+    assert len(set(oecd.stamps)) == 1
     files = s3.manifest().files
     assert list(files) == [url]
     assert files[url].token == '"crs-2"'
     assert s3.objects[files[url].object] == _zip(b"crs v2")
-
-
-def test_address_past_the_edge_keeps_an_existing_query():
-    address = refresher._address_past_edge(f"{_WEBFS}file.zip?a=b", at=_T0)
-
-    assert address == f"{_WEBFS}file.zip?a=b&refresh={int(_T0.timestamp())}"
 
 
 @pytest.mark.parametrize(
@@ -1966,6 +1943,7 @@ def test_staged_file_is_published_and_then_deleted(oecd, gcloud, monkeypatch, ca
 
     # The job reads only content constraints, never OECD's file server.
     assert oecd.webfs_requests() == [url, url]
+    assert len(set(oecd.stamps)) == 1
     ingest_requests = oecd.requests[staged_requests:]
     assert ingest_requests
     assert all("/contentconstraint/" in request for request in ingest_requests)

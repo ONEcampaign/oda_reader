@@ -45,6 +45,7 @@ from oda_reader._cache.manager import (
     offers_older_file,
     stale_marker,
 )
+from oda_reader._http_primitives import edge_stamp
 from oda_reader.download.download_tools import (
     BULK_DATASETS,
     _atomic_write,
@@ -234,7 +235,8 @@ def scan(
             that resolves the file's URL still uses the process-wide HTTP
             cache.
         refresh: If True, download the bulk file even when a current copy is
-            cached, and bypass the cached dataflow annotations.
+            cached, and bypass the cached dataflow annotations. The
+            requests for the file go past the edge cache of OECD's file host.
         offline: If True, make no network request and use the cached or
             registered copy whatever its age.
 
@@ -336,8 +338,8 @@ def release(
     hash is hashed once, which takes seconds for CRS. The cached copy online
     is the copy of the file at the URL OECD publishes now, the one `scan`
     would serve. A copy of a URL OECD has retired does not count. When the
-    host offers an older file than a cached copy downloaded in the last 30
-    days, its answer may come from an old copy of the file, so the cached
+    host offers an older file than a cached copy downloaded in the last
+    day, its answer may come from an old copy of the file, so the cached
     copy's token is returned, as `scan` serves that copy. When the host
     refuses the request with a Cloudflare challenge, a 403 or a 429, the
     token from the bulk-file mirror's manifest, read without a download, is
@@ -388,7 +390,7 @@ def release(
     url, label_release_id = _resolve_bulk_file(
         flow_url, label, bypass_annotation_cache=refresh
     )
-    probe = _probe_bulk_file(url)
+    probe = _probe_bulk_file(url, stamp=edge_stamp(to_the_second=refresh))
     # `scan` reads the record under the current URL's key, so a copy of a
     # URL OECD has since retired is not this dataset's cached copy here.
     key = _bulk_cache_key(url)
@@ -557,7 +559,10 @@ def _bulk_file(
         url, label_release = _resolve_bulk_file(
             flow_url, label, bypass_annotation_cache=bypass_annotation_cache
         )
-        probe = _probe_bulk_file(url)
+        # The download uses the probe's stamp.
+        probe = _probe_bulk_file(
+            url, stamp=edge_stamp(to_the_second=bypass_annotation_cache)
+        )
         path, record = _ensure_cached_bulk_file(
             url,
             probe,

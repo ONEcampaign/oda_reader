@@ -1,5 +1,7 @@
 """Unit tests for QueryBuilder filter construction."""
 
+from datetime import datetime, timedelta, timezone
+
 import pytest
 
 from oda_reader.download.query_builder import QueryBuilder
@@ -160,6 +162,30 @@ class TestQueryBuilderURL:
         assert "*.*.*.*.*.*.*" in url
         assert "c[TIME_PERIOD]=ge:2020+le:2023" in url
         assert "format=csvfilewithlabels" in url
+
+    @pytest.mark.parametrize(
+        ("dataflow_id", "api_version", "end", "period"),
+        [
+            ("DSD_CRS@DF_CRS", 1, 2023, "endPeriod=2023-12-31T12:45:24"),
+            ("DSD_CRS@DF_CRS", 1, "2023", "endPeriod=2023-12-31T12:45:24"),
+            ("DSD_CRS@DF_CRS", 1, None, "endPeriod=2100-12-31T12:45:24"),
+            ("DSD_CRS@DF_CRS", 1, "2023-06-30", "endPeriod=2023-06-30"),
+            ("DSD_CRS@DF_CRS", 2, 2023, "c[TIME_PERIOD]=ge:1950+le:2023"),
+            ("DSD_DAC1@DF_DAC1", 1, 2023, "endPeriod=2023"),
+            ("DSD_DAC1@DF_DAC1", 1, None, None),
+        ],
+    )
+    def test_load_time_ends_a_dcd_public_query(
+        self, dataflow_id, api_version, end, period
+    ):
+        """The load time is given in another zone, and the query is in UTC."""
+        loaded = datetime(2026, 10, 8, 14, 45, 24, tzinfo=timezone(timedelta(hours=2)))
+        qb = QueryBuilder(dataflow_id, "1.8", api_version=api_version)
+
+        url = qb.set_time_period(None, end, data_loaded=loaded).build_query()
+
+        expected = ["format=csvfilewithlabels"] + ([period] if period else [])
+        assert url.partition("?")[2].split("&") == expected
 
     def test_build_query_crs_base_url(self):
         """Test CRS uses correct base URL."""

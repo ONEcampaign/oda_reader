@@ -34,10 +34,10 @@ ISO_FORMAT = "%Y-%m-%dT%H:%M:%S%z"
 _TMP_MAX_AGE_SECONDS = 86_400  # 24 hours
 _SNAPSHOT_PREFIX = ".snapshot-"
 # How long after its download a cached copy stands against an older file from
-# its host (`offers_older_file`). An edge cache in front of OECD's hosts may
-# keep an answer for 30 days. An older file still offered after that is one
-# the host put back.
-_OLDER_FILE_DAYS = 30
+# its host (`offers_older_file`). Bulk readers ask OECD's host for an address that
+# changes every hour, so its edge cache can answer with a file about an hour old.
+# An older file still offered after a day is one the host put back.
+_OLDER_FILE_DAYS = 1
 
 # Where a cached payload came from: its own host, the bulk-file mirror, or
 # a local file put in with `CacheManager.register`.

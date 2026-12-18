@@ -1,5 +1,28 @@
 # Changelog for oda_reader
 
+## 1.18.2 (2026-12-19)
+
+- **New bulk files and releases are found sooner.** The OECD's servers keep copies of their answers
+  and return the copy when the same address is asked again: for up to 30 days for the API of CRS,
+  CPA and Multisystem, two hours for DAC1 and DAC2, and several days for bulk files. On 18 December
+  2026 the copy of the DAC1 file was 5.5 days old, and `label_release()` still gave v20261006 for
+  CRS and Multisystem after the OECD's listing said v20261218. ODA Reader now adds the hour to the
+  addresses it asks. It reads a replaced bulk file within about an hour, and its release label,
+  address and version within about a day. `refresh=True` asks the OECD itself.
+
+- **Data the OECD replaces under the same version is found within about a day for CRS, CPA and
+  Multisystem too.** It could stay hidden for 30 days. This applies to `download_crs()`,
+  `download_cpa()` and `download_multisystem()` when the query ends with a year or has no end. When
+  the OECD still answers with data from before the replacement, the `download_*()` functions return
+  it with a warning and do not cache it.
+
+- **Finding the latest version takes one request.** 1.18.1 also asked for the versions that could
+  follow. When the OECD refuses the new form of address, ODA Reader asks the plain one and logs a
+  warning that the answer may be old.
+
+- **The message of `BulkDownloadChallengeError` links to the OECD's current file.** The link is also
+  in the new attribute `browser_url`, and `register_bulk_file()` accepts it as `url`.
+
 ## 1.18.1 (2026-12-18)
 
 - **API queries for CRS, CPA and Multisystem find a new release within a day of the OECD loading it.** The
