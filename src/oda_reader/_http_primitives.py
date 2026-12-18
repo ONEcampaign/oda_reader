@@ -166,7 +166,17 @@ _CACHE_ENABLED: bool = True
 # explicit-version lookup never changes, so it keeps the 7-day default.
 _LATEST_DATAFLOW_URL = re.compile(
     r"/rest/dataflow/OECD\.DCD\.FSD/[^/?]+/latest\?references=datastructure$"
+    r"|/rest/contentconstraint/OECD\.DCD\.FSD/[^/?]+/latest$"
 )
+
+# The 404 body of a data query on a dataflow version whose data the OECD has not
+# loaded yet. It ends when the data arrives, so it is never cached.
+NO_DATA_LOADED = "doesn't contain a mapping set"
+
+
+def _is_cacheable(response: requests.Response) -> bool:
+    """False for a 404 that says the dataflow version has no data loaded yet."""
+    return response.status_code != 404 or NO_DATA_LOADED not in response.text
 
 
 def _get_http_session() -> requests_cache.CachedSession:
@@ -190,6 +200,7 @@ def _get_http_session() -> requests_cache.CachedSession:
             expire_after=604800,  # 7 days
             urls_expire_after={_LATEST_DATAFLOW_URL: 86400},  # 1 day
             allowable_codes=(200, 404),  # SDMX answers a query with no data with 404
+            filter_fn=_is_cacheable,
             stale_if_error=True,  # Use stale cache if API errors
         )
 

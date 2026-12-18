@@ -169,11 +169,17 @@ def get_data_from_api(url: str, compressed: bool = True) -> str:
     """
     headers = {"Accept-Encoding": "gzip"} if compressed else {}
 
-    status_code, response, _ = _get_response_text(url, headers=headers)
+    status_code, response, from_cache = _get_response_text(url, headers=headers)
 
     if (status_code == 500) and (response.find("not set to") > 0):
         url = url.replace("public", "dcd-public")
-        status_code, response, _ = _get_response_text(url, headers=headers)
+        status_code, response, from_cache = _get_response_text(url, headers=headers)
+
+    # Versions up to 1.17.0 cached this answer, so the data may be there by now.
+    if from_cache and _http_primitives.NO_DATA_LOADED in response[:2000]:
+        status_code, response, _ = _get_response_text(
+            url, headers=headers, force_refresh=True
+        )
 
     if status_code <= 299:
         return response
@@ -181,6 +187,13 @@ def get_data_from_api(url: str, compressed: bool = True) -> str:
     _logger.error(f"Error {status_code}: {response}")
     if "NoRecordsFound" in response:
         raise ConnectionError(f"No data matches the filters requested from {url}")
+    if _http_primitives.NO_DATA_LOADED in response:
+        raise ConnectionError(
+            f"Error {status_code}: the OECD has published the dataflow version "
+            f"requested from {url} but has not loaded its data yet. Omit "
+            "dataflow_version to read the latest version with data, or try again "
+            "later."
+        )
     if any(pattern in response for pattern in _MISSING_DATAFLOW_PATTERNS):
         raise ConnectionError(
             f"Error {status_code}: the dataflow version requested from {url} "

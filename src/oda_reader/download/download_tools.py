@@ -425,7 +425,7 @@ def download(
         version (str): The version of the data to download.
         dataflow_id (str): The dataflow id of the data to download.
         dataflow_version (str | None): The dataflow version to read. Defaults to the
-            latest published version.
+            latest version with data.
         start_year (int): The start year of the data to download. Optional
         end_year (int): The end year of the data to download. Optional
         filters (dict): Optional filters to pass to the download.

@@ -78,6 +78,7 @@ class TestDownloadWithMocks:
                 "Could not find Dataflow and/or DSD related with this data request",
                 "clear_version_cache",
             ),
+            ("Dataflow '...' doesn't contain a mapping set", "has not loaded its data"),
         ],
     )
     def test_get_data_from_api_404_raises_without_retry(self, mocker, body, message):
@@ -93,8 +94,23 @@ class TestDownloadWithMocks:
 
         assert mock_get_response.call_count == 1
         assert url in str(error.value)
-        if body == "NoRecordsFound":
+        if "Could not find" not in body:
             assert "clear_version_cache" not in str(error.value)
+
+    def test_get_data_from_api_rereads_a_cached_no_data_404(
+        self, mocker, sample_csv_response
+    ):
+        """Versions up to 1.17.0 cached it for a week, and the data may be there."""
+        mock_get_response = mocker.patch(
+            "oda_reader.common._get_response_text",
+            side_effect=[
+                (404, "Dataflow '...' doesn't contain a mapping set", True),
+                (200, sample_csv_response, False),
+            ],
+        )
+
+        assert get_data_from_api("https://example.com/data") == sample_csv_response
+        assert mock_get_response.call_args.kwargs["force_refresh"] is True
 
     def test_get_data_from_api_not_set_retries_on_dcd_public(
         self, mocker, sample_csv_response

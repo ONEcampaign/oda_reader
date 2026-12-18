@@ -1,20 +1,30 @@
 """Dataflow resolution via the OECD SDMX metadata endpoint.
 
-One request per dataflow, ``{host}dataflow/OECD.DCD.FSD/{dataflow_id}/{version}
-?references=datastructure``, returns the dataflow's version and the data
-structure it references. :func:`resolve_dataflow` reads both, so a caller
-knows which version it is reading and the order of that version's key
-dimensions.
+``{host}dataflow/OECD.DCD.FSD/{dataflow_id}/{version}?references=datastructure``
+returns a dataflow's version and the data structure it references.
+:func:`resolve_dataflow` reads both, so a caller knows which version it is
+reading and the order of that version's key dimensions.
+
+The OECD publishes a new dataflow version before it loads the version's data,
+and until then a data query for it answers 404. The dataflow's "actual"
+content constraint, ``{host}contentconstraint/OECD.DCD.FSD/CR_A_{dataflow_id}
+/latest``, describes the data loaded and names the dataflow version that holds
+it. A latest lookup reads that version, and falls back to the ``latest``
+dataflow when the constraint cannot be read.
 
 HTTP calls are made through the project's shared requests-cache session and
 are subject to the global rate limiter — both sourced from _http_primitives
 to avoid a circular import with common.py.
 """
 
+import json
 import logging
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
+from math import inf
 from time import monotonic
+
+from requests import RequestException
 
 from oda_reader._http_primitives import get_response_text
 
@@ -41,12 +51,18 @@ class DataflowStructure:
     dimensions: tuple[str, ...]
 
 
+_CONSTRAINT_ACCEPT = "application/vnd.sdmx.structure+json;version=1.0"
+
 # A latest lookup is re-resolved after a day, matching its HTTP cache expiry,
 # so a long-lived process sees a new release.
 _LATEST_TTL_SECONDS = 86400
 
+# How long a latest version stands when the OECD's answer did not say whether it
+# has data.
+_UNCONFIRMED_TTL_SECONDS = 300
+
 # In-process cache: (dataflow_id, requested version or None for latest) to
-# the structure and the monotonic time it was resolved.
+# the structure and the monotonic time it expires.
 _structure_cache: dict[tuple[str, str | None], tuple[DataflowStructure, float]] = {}
 
 # Set by clear_version_cache. The first lookup of each key after the clear
@@ -78,6 +94,44 @@ def _build_metadata_url(dataflow_id: str, version: str | None) -> str:
         f"{sdmx_rest_host(dataflow_id)}dataflow/{AGENCY_ID}/{dataflow_id}"
         f"/{version or 'latest'}?references=datastructure"
     )
+
+
+def _data_version(dataflow_id: str, *, force_refresh: bool) -> str | None:
+    """Return the newest version of a dataflow that has data, or ``None``.
+
+    Reads the dataflow URN the actual content constraint is attached to, such
+    as ``...Dataflow=OECD.DCD.FSD:DSD_CRS@DF_CRS(1.7)``. ``None`` means the
+    constraint could not be read or names no version, and is logged.
+    """
+    problem: object = "it names no version"
+    url = (
+        f"{sdmx_rest_host(dataflow_id)}contentconstraint/{AGENCY_ID}"
+        f"/CR_A_{dataflow_id}/latest"
+    )
+    urn_prefix = f"Dataflow={AGENCY_ID}:{dataflow_id}("
+    try:
+        status_code, text, _ = get_response_text(
+            url, headers={"Accept": _CONSTRAINT_ACCEPT}, force_refresh=force_refresh
+        )
+        if status_code == 200:
+            versions = [
+                urn.partition(urn_prefix)[2].removesuffix(")")
+                for constraint in json.loads(text)["data"]["contentConstraints"]
+                if constraint.get("type") == "Actual"
+                for urn in constraint["constraintAttachment"]["dataflows"]
+                if urn_prefix in urn
+            ]
+            if versions:
+                return max(versions, key=lambda v: [int(part) for part in v.split(".")])
+        else:
+            problem = f"HTTP {status_code}"
+    except (RequestException, ValueError, KeyError, TypeError, AttributeError) as error:
+        problem = repr(error)
+    logger.warning(
+        f"Could not read which version of dataflow '{dataflow_id}' has data from "
+        f"{url}: {problem}. Reading the latest version, which may have no data yet."
+    )
+    return None
 
 
 def _local_name(element: ET.Element) -> str:
@@ -173,16 +227,20 @@ def resolve_dataflow(
 ) -> DataflowStructure:
     """Resolve a dataflow version and the order of its key dimensions.
 
+    The latest version is the newest one with data. A version the OECD has
+    published but not yet loaded is passed over until its data is there.
+
     Results are cached in-process by ``(dataflow_id, version)``. An explicit
     version stays for the life of the process and the latest for one day. The HTTP
     cache keeps a ``latest`` lookup for one day and an explicit-version lookup
-    for seven. Call :func:`clear_version_cache` to see a release published
+    for seven. When the OECD's answer does not say which version has data, the
+    latest published version is used and looked up again after five minutes. Call :func:`clear_version_cache` to see a release published
     within the day.
 
     Args:
         dataflow_id: The SDMX dataflow identifier, e.g. ``DSD_DAC1@DF_DAC1``.
         version: The dataflow version to read, e.g. ``"1.5"``. ``None`` reads
-            the latest published version.
+            the latest version with data.
         refresh: If ``True``, skip the in-process cache and the HTTP cache and
             read the OECD's current answer, then store it.
 
@@ -198,15 +256,16 @@ def resolve_dataflow(
     key = (dataflow_id, version)
     cached = _structure_cache.get(key)
     if cached is not None and not refresh:
-        structure, resolved_at = cached
-        if version is not None or monotonic() - resolved_at < _LATEST_TTL_SECONDS:
+        structure, expires_at = cached
+        if monotonic() < expires_at:
             return structure
 
-    url = _build_metadata_url(dataflow_id, version)
+    force_refresh = refresh or (_bypass_http_cache_until_resolved and cached is None)
+    target = version or _data_version(dataflow_id, force_refresh=force_refresh)
     status_code, text, _ = get_response_text(
-        url,
+        _build_metadata_url(dataflow_id, target),
         headers={},
-        force_refresh=refresh or (_bypass_http_cache_until_resolved and cached is None),
+        force_refresh=force_refresh,
     )
 
     if status_code == 404 and version is not None:
@@ -217,11 +276,15 @@ def resolve_dataflow(
     if status_code > 299:
         raise ConnectionError(
             f"Metadata endpoint returned HTTP {status_code} for "
-            f"dataflow '{dataflow_id}' version {version or 'latest'}: {text[:200]}"
+            f"dataflow '{dataflow_id}' version {target or 'latest'}: {text[:200]}"
         )
 
     structure = _parse_dataflow_structure(text, dataflow_id)
-    _structure_cache[key] = (structure, monotonic())
+    if version is not None:
+        lifetime = inf
+    else:
+        lifetime = _LATEST_TTL_SECONDS if target else _UNCONFIRMED_TTL_SECONDS
+    _structure_cache[key] = (structure, monotonic() + lifetime)
     logger.info(
         f"Resolved dataflow '{dataflow_id}' {version or 'latest'} to "
         f"{structure.version}"
@@ -230,7 +293,7 @@ def resolve_dataflow(
 
 
 def discover_latest_version(dataflow_id: str, *, refresh: bool = False) -> str:
-    """Return the latest published version of a dataflow.
+    """Return the latest version of a dataflow that has data.
 
     Args:
         dataflow_id: The SDMX dataflow identifier, e.g. ``DSD_DAC1@DF_DAC1``.

@@ -1,0 +1,333 @@
+{
+  "data": {
+    "contentConstraints": [
+      {
+        "id": "CR_A_DSD_DAC1@DF_DAC1",
+        "version": "1.8",
+        "agencyID": "OECD.DCD.FSD",
+        "isExternalReference": false,
+        "isFinal": false,
+        "validFrom": "2026-10-08T12:45:24Z",
+        "name": "Availability (A) for DSD_DAC1@DF_DAC1",
+        "names": {
+          "en": "Availability (A) for DSD_DAC1@DF_DAC1"
+        },
+        "annotations": [
+          {
+            "title": "A",
+            "type": "ReleaseVersion"
+          },
+          {
+            "id": "obs_count",
+            "title": "967656",
+            "type": "sdmx_metrics"
+          }
+        ],
+        "type": "Actual",
+        "constraintAttachment": {
+          "dataflows": [
+            "urn:sdmx:org.sdmx.infomodel.datastructure.Dataflow=OECD.DCD.FSD:DSD_DAC1@DF_DAC1(1.8)"
+          ]
+        },
+        "cubeRegions": [
+          {
+            "isIncluded": true,
+            "keyValues": [
+              {
+                "id": "DONOR",
+                "values": [
+                  "ESP",
+                  "ISR",
+                  "KAZ",
+                  "DAC_EC",
+                  "ITA",
+                  "TUR",
+                  "SAU",
+                  "DEU",
+                  "USA",
+                  "CYP",
+                  "THA",
+                  "DAC",
+                  "HUN",
+                  "SVN",
+                  "BGR",
+                  "KWT",
+                  "AZE",
+                  "LUX",
+                  "TWN",
+                  "G7",
+                  "NLD",
+                  "AUS",
+                  "FIN",
+                  "SVK",
+                  "ARE",
+                  "QAT",
+                  "CAN",
+                  "BEL",
+                  "PRT",
+                  "4EU001",
+                  "LTU",
+                  "GBR",
+                  "TLS",
+                  "DNK",
+                  "SWE",
+                  "ALLM",
+                  "MCO",
+                  "W_O",
+                  "LIE",
+                  "DACEU",
+                  "ISL",
+                  "FRA",
+                  "LVA",
+                  "POL",
+                  "AUT",
+                  "NZL",
+                  "WXDAC",
+                  "HRV",
+                  "CHE",
+                  "IRL",
+                  "CZE",
+                  "NOR",
+                  "KOR",
+                  "MLT",
+                  "GRC",
+                  "ROU",
+                  "JPN",
+                  "EST"
+                ]
+              },
+              {
+                "id": "SECTOR",
+                "values": [
+                  "_Z"
+                ]
+              },
+              {
+                "id": "MEASURE",
+                "values": [
+                  "3300",
+                  "2103",
+                  "420",
+                  "1211",
+                  "298",
+                  "207",
+                  "3840",
+                  "3102",
+                  "2901",
+                  "1301",
+                  "1826",
+                  "1044",
+                  "2100",
+                  "305",
+                  "1810",
+                  "388",
+                  "1214",
+                  "1615",
+                  "11023",
+                  "3405",
+                  "11018",
+                  "340",
+                  "3000",
+                  "2222",
+                  "1800",
+                  "1906",
+                  "303",
+                  "1230",
+                  "11030",
+                  "2234",
+                  "3401",
+                  "11042",
+                  "8000",
+                  "3860",
+                  "415",
+                  "1210",
+                  "1904",
+                  "1500",
+                  "1410",
+                  "5",
+                  "200",
+                  "1610",
+                  "7530",
+                  "751",
+                  "301",
+                  "1901",
+                  "1400",
+                  "304",
+                  "1020",
+                  "1010",
+                  "2221",
+                  "1621",
+                  "1200",
+                  "1320",
+                  "2232",
+                  "11040",
+                  "11002",
+                  "3320",
+                  "2108",
+                  "1700",
+                  "327",
+                  "2107",
+                  "1616",
+                  "1120",
+                  "1300",
+                  "1999",
+                  "3403",
+                  "11016",
+                  "11015",
+                  "2",
+                  "2101",
+                  "345",
+                  "3100",
+                  "2220",
+                  "2902",
+                  "1220",
+                  "2225",
+                  "11017",
+                  "210",
+                  "1902",
+                  "1600",
+                  "805",
+                  "1212",
+                  "1622",
+                  "1910",
+                  "11022",
+                  "1900",
+                  "2105",
+                  "425",
+                  "359",
+                  "1640",
+                  "1510",
+                  "2999",
+                  "2210",
+                  "325",
+                  "1614",
+                  "1110",
+                  "1030",
+                  "3402",
+                  "11041",
+                  "12110",
+                  "1015",
+                  "2000",
+                  "1520",
+                  "1611",
+                  "1820",
+                  "1630",
+                  "1330",
+                  "2110",
+                  "2231",
+                  "295",
+                  "2233",
+                  "3404",
+                  "11010",
+                  "4",
+                  "2102",
+                  "99999",
+                  "7860",
+                  "1623",
+                  "1213",
+                  "1045",
+                  "11021",
+                  "3",
+                  "1",
+                  "3200",
+                  "7950",
+                  "3530",
+                  "300",
+                  "1903",
+                  "1624",
+                  "1100",
+                  "1420",
+                  "2224",
+                  "3400",
+                  "12100",
+                  "11019",
+                  "326",
+                  "1905",
+                  "2106",
+                  "3890",
+                  "1617",
+                  "2223",
+                  "11044",
+                  "1310",
+                  "2104",
+                  "1620",
+                  "307",
+                  "11024",
+                  "11020",
+                  "12000",
+                  "11026"
+                ]
+              },
+              {
+                "id": "TYING_STATUS",
+                "values": [
+                  "_Z"
+                ]
+              },
+              {
+                "id": "FLOW_TYPE",
+                "values": [
+                  "1152",
+                  "1140",
+                  "1120",
+                  "1150",
+                  "1160",
+                  "1130",
+                  "1121",
+                  "1151",
+                  "1122"
+                ]
+              },
+              {
+                "id": "UNIT_MEASURE",
+                "values": [
+                  "XDC",
+                  "PT_B5G",
+                  "USD",
+                  "HB"
+                ]
+              },
+              {
+                "id": "PRICE_BASE",
+                "values": [
+                  "V",
+                  "Q"
+                ]
+              },
+              {
+                "id": "TIME_PERIOD",
+                "timeRange": {
+                  "startPeriod": {
+                    "period": "1960-01-01T00:00:00",
+                    "isInclusive": true
+                  },
+                  "endPeriod": {
+                    "period": "2025-12-31T00:00:00",
+                    "isInclusive": true
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "meta": {
+    "schema": "https://raw.githubusercontent.com/sdmx-twg/sdmx-json/develop/structure-message/tools/schemas/1.0/sdmx-json-structure-schema.json",
+    "contentLanguages": [
+      "en"
+    ],
+    "id": "IDREF4795",
+    "prepared": "2026-12-18T08:30:58Z",
+    "test": false,
+    "sender": {
+      "id": "Unknown"
+    },
+    "receiver": [
+      {
+        "id": "Unknown"
+      }
+    ]
+  }
+}

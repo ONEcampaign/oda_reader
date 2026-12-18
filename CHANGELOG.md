@@ -1,5 +1,19 @@
 # Changelog for oda_reader
 
+## Unreleased
+
+- **Downloads read the newest dataflow version that has data.** The OECD publishes a new dataflow
+  version before it loads the version's data, and until then a query for it answers 404. The
+  OECD listed Multisystem 1.8 with no data while 1.7 held the dataset, so `download_multisystem()`
+  raised `ConnectionError`. A lookup of the latest version now reads the dataflow's content
+  constraint, which names the version whose data is loaded. This adds one request per dataflow a
+  day. When the constraint cannot be read, the latest version is used for five minutes and a
+  warning is logged.
+  An explicit `dataflow_version` is read as given.
+
+- **A 404 for a version with no data yet is no longer cached.** It was kept for seven days, so a
+  call kept failing after the OECD loaded the data. The error now says the data is not loaded.
+
 ## 1.17.0 (2026-12-14)
 
 - **Falls back to a mirror of the bulk files when OECD's file server refuses a download.** A
