@@ -13,6 +13,7 @@ import re
 import time
 from collections import deque
 from collections.abc import Callable
+from datetime import datetime
 from importlib.metadata import version
 from typing import cast
 from urllib.parse import urljoin, urlsplit
@@ -166,7 +167,24 @@ _CACHE_ENABLED: bool = True
 # explicit-version lookup never changes, so it keeps the 7-day default.
 _LATEST_DATAFLOW_URL = re.compile(
     r"/rest/dataflow/OECD\.DCD\.FSD/[^/?]+/latest\?references=datastructure$"
+    r"|/rest/contentconstraint/OECD\.DCD\.FSD/[^/?]+/latest$"
 )
+
+# The 404 body of a data query on a dataflow version whose data the OECD has not
+# loaded yet. It ends when the data arrives, so it is never cached.
+NO_DATA_LOADED = "doesn't contain a mapping set"
+
+
+def _is_cacheable(response: requests.Response) -> bool:
+    """False for a 404 that ends when the OECD loads a dataflow's data.
+
+    These are a data query on a version with no data yet, and a lookup of the
+    content constraint that names the version with data.
+    """
+    return response.status_code != 404 or not (
+        "/rest/contentconstraint/" in (response.url or "")
+        or NO_DATA_LOADED in response.text
+    )
 
 
 def _get_http_session() -> requests_cache.CachedSession:
@@ -190,6 +208,7 @@ def _get_http_session() -> requests_cache.CachedSession:
             expire_after=604800,  # 7 days
             urls_expire_after={_LATEST_DATAFLOW_URL: 86400},  # 1 day
             allowable_codes=(200, 404),  # SDMX answers a query with no data with 404
+            filter_fn=_is_cacheable,
             stale_if_error=True,  # Use stale cache if API errors
         )
 
@@ -197,7 +216,11 @@ def _get_http_session() -> requests_cache.CachedSession:
 
 
 def get_response_text(
-    url: str, headers: dict, *, force_refresh: bool = False
+    url: str,
+    headers: dict,
+    *,
+    force_refresh: bool = False,
+    newer_than: datetime | None = None,
 ) -> tuple[int, str, bool]:
     """GET request returning status code, text content, and cache hit status.
 
@@ -211,9 +234,15 @@ def get_response_text(
             fresh response. Used to recover from a stale cached response
             that keeps pointing at a dead resource between the cache's
             normal expiry.
+        newer_than: If given, a response cached before this time is fetched
+            again.
 
     Returns:
         tuple[int, str, bool]: Status code, text content, and whether from cache.
+
+    Raises:
+        requests.RequestException: If a response older than *newer_than* cannot
+            be fetched again.
     """
     API_RATE_LIMITER.wait()
 
@@ -223,6 +252,14 @@ def get_response_text(
             session.get, url, headers, force_refresh=force_refresh
         )
         from_cache = getattr(response, "from_cache", False)
+        if (
+            from_cache
+            and newer_than is not None
+            and cast(requests_cache.CachedResponse, response).created_at < newer_than
+        ):
+            logger.info(f"Cached before the OECD loaded new data, so refetched: {url}")
+            response = _get_same_origin(session.get, url, headers, force_refresh=True)
+            from_cache = getattr(response, "from_cache", False)
         if from_cache:
             logger.info(f"Loading data from HTTP cache: {url}")
         else:

@@ -192,7 +192,7 @@ def download_crs(
         pre_process (bool): Whether to preprocess the data. Defaults to True. Preprocessing makes it comply with the .stat schema.
         dotstat_codes (bool): Whether to convert the donor codes to the .stat schema.
         as_grant_equivalent (bool): Whether to download the grant equivalent data instead of flows.
-        dataflow_version (str | None): The dataflow version to read. Defaults to the latest published version.
+        dataflow_version (str | None): The dataflow version to read. Defaults to the latest version with data.
 
     Returns:
         pd.DataFrame: The CRS data.

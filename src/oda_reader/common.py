@@ -1,6 +1,7 @@
 import logging
 import re
 from copy import deepcopy
+from datetime import datetime
 from io import StringIO
 from pathlib import Path
 
@@ -152,12 +153,15 @@ def text_to_stringio(response_text: str) -> StringIO:
     return StringIO(response_text)
 
 
-def get_data_from_api(url: str, compressed: bool = True) -> str:
+def get_data_from_api(
+    url: str, compressed: bool = True, *, newer_than: datetime | None = None
+) -> str:
     """Download a CSV file from an API endpoint and return it as text.
 
     Args:
         url: The URL of the API endpoint.
         compressed: Whether the data is fetched compressed. Strongly recommended.
+        newer_than: If given, a response cached before this time is fetched again.
 
     Returns:
         str: The response text from the API.
@@ -169,11 +173,21 @@ def get_data_from_api(url: str, compressed: bool = True) -> str:
     """
     headers = {"Accept-Encoding": "gzip"} if compressed else {}
 
-    status_code, response, _ = _get_response_text(url, headers=headers)
+    status_code, response, from_cache = _get_response_text(
+        url, headers=headers, newer_than=newer_than
+    )
 
     if (status_code == 500) and (response.find("not set to") > 0):
         url = url.replace("public", "dcd-public")
-        status_code, response, _ = _get_response_text(url, headers=headers)
+        status_code, response, from_cache = _get_response_text(
+            url, headers=headers, newer_than=newer_than
+        )
+
+    # Versions up to 1.17.0 cached this answer, so the data may be there by now.
+    if from_cache and _http_primitives.NO_DATA_LOADED in response[:2000]:
+        status_code, response, _ = _get_response_text(
+            url, headers=headers, force_refresh=True
+        )
 
     if status_code <= 299:
         return response
@@ -181,6 +195,13 @@ def get_data_from_api(url: str, compressed: bool = True) -> str:
     _logger.error(f"Error {status_code}: {response}")
     if "NoRecordsFound" in response:
         raise ConnectionError(f"No data matches the filters requested from {url}")
+    if _http_primitives.NO_DATA_LOADED in response:
+        raise ConnectionError(
+            f"Error {status_code}: the OECD has published the dataflow version "
+            f"requested from {url} but has not loaded its data yet. Omit "
+            "dataflow_version to read the latest version with data, or try again "
+            "later."
+        )
     if any(pattern in response for pattern in _MISSING_DATAFLOW_PATTERNS):
         raise ConnectionError(
             f"Error {status_code}: the dataflow version requested from {url} "
@@ -191,7 +212,11 @@ def get_data_from_api(url: str, compressed: bool = True) -> str:
 
 
 def api_response_to_df(
-    url: str, read_csv_options: dict | None = None, compressed: bool = True
+    url: str,
+    read_csv_options: dict | None = None,
+    compressed: bool = True,
+    *,
+    newer_than: datetime | None = None,
 ) -> pd.DataFrame:
     """Download a CSV file from an API endpoint and return it as a DataFrame.
 
@@ -199,6 +224,8 @@ def api_response_to_df(
         url (str): The URL of the API endpoint.
         read_csv_options (dict): Options to pass to `pd.read_csv`.
         compressed (bool): Whether the data is fetched compressed. Strongly recommended.
+        newer_than (datetime): If given, a response cached before this time is
+            fetched again. A read that is not compressed is never cached.
 
     Returns:
         pd.DataFrame: The data as a DataFrame.
@@ -213,7 +240,7 @@ def api_response_to_df(
         return pd.read_csv(url, **read_csv_options)
 
     # Fetch the data from the API with compression headers
-    response = get_data_from_api(url=url, compressed=compressed)
+    response = get_data_from_api(url=url, compressed=compressed, newer_than=newer_than)
 
     # Convert the content to stringIO
     data = text_to_stringio(response)

@@ -156,7 +156,7 @@ crs = bulk_download_crs(use_raw_cache=False)
 
 The integrity check on the freshly downloaded payload still runs. Only the
 on-disk caching is skipped. This flag is available on `bulk_download_crs`,
-`download_crs_file`, `bulk_download_dac1`, `bulk_download_dac2a`,
+`download_crs_file`, `download_cpa_file`, `bulk_download_dac1`, `bulk_download_dac2a`,
 `bulk_download_dac2b`, and `bulk_download_multisystem`.
 
 See [Cache](getting-started.md#cache) for where the cache lives and how to clear it.

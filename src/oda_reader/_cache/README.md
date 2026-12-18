@@ -345,7 +345,8 @@ Typical cache sizes:
 ### Cache Expiration
 
 - **HTTP cache**: 7 days (604800 seconds)
-- **DataFrame cache**: No automatic expiration (cleared manually or on size limit)
+- **DataFrame cache**: 7 days. Expired entries are deleted when a new one is written.
+- **New data**: The OECD can replace the data of a dataflow version. Its content constraint says when the data was loaded, is read once a day, and an HTTP response or DataFrame from before the load is fetched again. `clear_version_cache()` makes the next query read the constraint at once.
 - **Bulk files**: Configurable TTL (default: 90 days). An entry past its TTL is refetched on an online read. It is deleted the first time a process makes a bulk download call only when a newer copy of the same dataset is cached.
 
 ### When Cache Is NOT Used
@@ -353,7 +354,8 @@ Typical cache sizes:
 Cache is bypassed when:
 
 1. Caching is disabled (`disable_cache()` or `disable_http_cache()`)
-1. Cache entry has expired (HTTP: 7 days, bulk files: per-entry TTL)
+1. Cache entry has expired (HTTP and DataFrame: 7 days, bulk files: per-entry TTL)
+1. The OECD has loaded new data since the entry was written
 1. Different parameters are used (cache keys are unique per parameter combination)
 
 ______________________________________________________________________
@@ -471,6 +473,7 @@ oda_reader/_cache/
     "url": "https://...",
     "pre_process": True,
     "dotstat_codes": True,
+    "data_loaded": "2026-10-08 12:45:24+00:00",
     # ... any other parameters
 }
 ```

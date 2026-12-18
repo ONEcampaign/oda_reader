@@ -45,7 +45,7 @@ from oda_reader.common import (
     enable_http_cache,
     get_http_cache_info,
 )
-from oda_reader.cpa import download_cpa
+from oda_reader.cpa import download_cpa, download_cpa_file
 from oda_reader.crdf import download_crdf, download_crdf_file, list_crdf_files
 from oda_reader.crs import bulk_download_crs, download_crs, download_crs_file
 from oda_reader.dac1 import bulk_download_dac1, download_dac1
@@ -178,6 +178,7 @@ __all__ = [
     "bulk_download_crs",
     "download_crs_file",
     "download_cpa",
+    "download_cpa_file",
     "download_aiddata",
     "download_crdf",
     "download_crdf_file",

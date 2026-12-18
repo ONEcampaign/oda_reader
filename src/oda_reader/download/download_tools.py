@@ -93,6 +93,11 @@ DAC1_FLOW_URL = BASE_DATAFLOW + "DSD_DAC1@DF_DAC1/"
 DAC2A_FLOW_URL = BASE_DATAFLOW + "DSD_DAC2@DF_DAC2A/"
 DAC2B_FLOW_URL = BASE_DATAFLOW + "DSD_DAC2@DF_DAC2B/"
 MULTI_FLOW_URL = BASE_DATAFLOW + "DSD_MULTI@DF_MULTI/"
+# The `public` host serves an older version of the CPA dataflow than `dcd-public`,
+# the host that serves its data.
+CPA_FLOW_URL = (
+    "https://sdmx.oecd.org/dcd-public/rest/dataflow/OECD.DCD.FSD/DSD_CPA@DF_CRS_CPA/"
+)
 
 # Names `register_bulk_file` accepts for `dataset`, each mapped to the
 # dataflow and EXT_RESOURCE label its bulk reader resolves. The labels match
@@ -252,6 +257,81 @@ def _detect_delimiter(file_obj: typing.IO[bytes], sample_size: int = 8192) -> st
         return "|" if pipe_count > comma_count else ","
 
 
+def _check_record_widths(
+    file_obj: typing.IO[bytes], delimiter: str, *, member: str, every_record: bool
+) -> None:
+    """Raise if a record of *file_obj* does not fit the header's columns.
+
+    A record with a delimiter too many or too few has its later fields under the
+    wrong columns, and a total of one column does not show it.
+
+    The first record must not be wider than the header, because pandas then
+    takes its first field as the index and moves every value one column to the
+    left. pandas itself refuses a later record wider than the first.
+
+    Args:
+        file_obj: The delimited file. It is read and rewound.
+        delimiter: Its delimiter.
+        member: Its name, for the error.
+        every_record: If True, every record must have as many fields as the
+            header.
+
+    Raises:
+        ValueError: If a record does not fit.
+    """
+    text = io.TextIOWrapper(file_obj, encoding="utf-8", newline="")
+    try:
+        reader = csv.reader(text, delimiter=delimiter, quotechar='"')
+        # A blank line is an empty record, which pandas skips.
+        records = (record for record in reader if record)
+        width = len(next(records, []))
+        if every_record:
+            bad_lines = [reader.line_num for record in records if len(record) != width]
+        else:
+            first = next(records, [])
+            bad_lines = [reader.line_num] if len(first) > width else []
+    finally:
+        text.detach()
+    file_obj.seek(0)
+    if bad_lines:
+        raise ValueError(
+            f"{member}: the record at line {bad_lines[0]} does not have the {width} "
+            f"fields of the header ({len(bad_lines)} such records found), so its "
+            "values cannot be matched to columns. The OECD published the file this way."
+        )
+
+
+def _read_delimited(
+    archive: zipfile.ZipFile, member: str, *, fixed_width: bool = False
+) -> pd.DataFrame:
+    """Read a delimited (csv/txt) zip *member*, detecting its delimiter.
+
+    Args:
+        archive: The open zip.
+        member: The member's name.
+        fixed_width: If True, refuse a file with a record whose field count is
+            not the header's. Off by default, since the CRS 2024 file has a few
+            short records.
+
+    Raises:
+        ValueError: If a record has more fields than the header, or another
+            number with *fixed_width*.
+    """
+    with archive.open(member) as file_obj:
+        delimiter = _detect_delimiter(file_obj)
+        logger.info(f"Detected delimiter for {member}: '{delimiter}'")
+        _check_record_widths(
+            file_obj, delimiter, member=member, every_record=fixed_width
+        )
+        return pd.read_csv(
+            file_obj,
+            delimiter=delimiter,
+            encoding="utf-8",
+            quotechar='"',
+            low_memory=False,
+        )
+
+
 def _open_zip(response_content: bytes | Path) -> zipfile.ZipFile:
     """Open a zip file from bytes or a file path."""
     if isinstance(response_content, bytes | bytearray):
@@ -272,7 +352,10 @@ def _iter_frames(response_content: bytes | Path) -> typing.Iterator[pd.DataFrame
 
 
 def _iter_csv_chunks(
-    response_content: bytes | Path, chunk_size: int = _CSV_ITERATOR_CHUNK_SIZE
+    response_content: bytes | Path,
+    chunk_size: int = _CSV_ITERATOR_CHUNK_SIZE,
+    *,
+    fixed_width: bool = False,
 ) -> typing.Iterator[pd.DataFrame]:
     """Iterate over chunks of delimited (csv/txt) files within a zip archive.
 
@@ -298,6 +381,7 @@ def _iter_csv_chunks(
     Args:
         response_content: Bytes or `Path` pointing to the zipped file.
         chunk_size: Rows per yielded `DataFrame`.
+        fixed_width: As in `_read_delimited`.
 
     Yields:
         pd.DataFrame: One chunk per `chunk_size` rows, in member order.
@@ -310,16 +394,7 @@ def _iter_csv_chunks(
         ]
         for file_name in csv_files:
             logger.info(f"Streaming {file_name}")
-            with z.open(file_name) as f_in:
-                delimiter = _detect_delimiter(f_in)
-                logger.info(f"Detected delimiter for {file_name}: '{delimiter}'")
-                df = pd.read_csv(
-                    f_in,
-                    delimiter=delimiter,
-                    encoding="utf-8",
-                    quotechar='"',
-                    low_memory=False,
-                )
+            df = _read_delimited(z, file_name, fixed_width=fixed_width)
             for start in range(0, len(df), chunk_size):
                 yield df.iloc[start : start + chunk_size].reset_index(drop=True)
 
@@ -425,7 +500,7 @@ def download(
         version (str): The version of the data to download.
         dataflow_id (str): The dataflow id of the data to download.
         dataflow_version (str | None): The dataflow version to read. Defaults to the
-            latest published version.
+            latest version with data.
         start_year (int): The start year of the data to download. Optional
         end_year (int): The end year of the data to download. Optional
         filters (dict): Optional filters to pass to the download.
@@ -505,7 +580,9 @@ def download(
     # Get the url
     url = qb.set_time_period(start=start_year, end=end_year).build_query()
 
-    # Check DataFrame cache first (includes preprocessing params in key)
+    # Check DataFrame cache first. The key includes the preprocessing params and
+    # when the OECD loaded the data, so data it replaces under the same version
+    # is read again.
     df_cache = dataframe_cache()
     cached_df = df_cache.get(
         dataflow_id=dataflow_id,
@@ -513,6 +590,7 @@ def download(
         url=url,
         pre_process=pre_process,
         dotstat_codes=dotstat_codes,
+        data_loaded=structure.data_loaded,
     )
 
     if cached_df is not None:
@@ -520,7 +598,9 @@ def download(
         return cached_df
 
     # Cache miss - fetch from API (HTTP layer may still cache)
-    df = api_response_to_df(url=url, read_csv_options=df_options)
+    df = api_response_to_df(
+        url=url, read_csv_options=df_options, newer_than=structure.data_loaded
+    )
 
     # Preprocess the data
     if pre_process:
@@ -538,6 +618,7 @@ def download(
         url=url,
         pre_process=pre_process,
         dotstat_codes=dotstat_codes,
+        data_loaded=structure.data_loaded,
     )
 
     logger.info("Data processed and cached.")
@@ -549,6 +630,7 @@ def _save_or_return_parquet_files_from_content(
     save_to_path: Path | str | None = None,
     *,
     as_iterator: bool = False,
+    fixed_width: bool = False,
 ) -> list[pd.DataFrame] | None | typing.Iterator[pd.DataFrame]:
     """Extract parquet, csv, or txt files from a zip archive.
 
@@ -568,6 +650,7 @@ def _save_or_return_parquet_files_from_content(
         as_iterator: When `True` return an iterator that yields `DataFrame`
             chunks instead of a single combined `DataFrame`. Defaults to
             ``False``.
+        fixed_width: As in `_read_delimited`. Ignored for parquet members.
 
     Returns:
         list[pd.DataFrame] | Iterator[pd.DataFrame] | None
@@ -628,7 +711,9 @@ def _save_or_return_parquet_files_from_content(
 
         elif csv_files:
             if as_iterator:
-                return _iter_csv_chunks(response_content=response_content)
+                return _iter_csv_chunks(
+                    response_content=response_content, fixed_width=fixed_width
+                )
 
             if save_to_path:
                 save_to_path.mkdir(parents=True, exist_ok=True)
@@ -656,35 +741,15 @@ def _save_or_return_parquet_files_from_content(
                     written_paths.add(tracking_key)
                     dest_path.parent.mkdir(parents=True, exist_ok=True)
                     logger.info(f"Saving {dest_path.relative_to(save_to_path)}")
-                    with z.open(file_name) as f_in:
-                        delimiter = _detect_delimiter(f_in)
-                        logger.info(f"Detected delimiter: '{delimiter}'")
-                        df = pd.read_csv(
-                            f_in,
-                            delimiter=delimiter,
-                            encoding="utf-8",
-                            quotechar='"',
-                            low_memory=False,
-                        )
+                    df = _read_delimited(z, file_name, fixed_width=fixed_width)
                     _atomic_write(dest_path, lambda tmp, _df=df: _df.to_parquet(tmp))
                 return None
 
             logger.info(f"Reading {len(csv_files)} csv/txt files.")
-            dfs = []
-            for file_name in csv_files:
-                with z.open(file_name) as f_in:
-                    delimiter = _detect_delimiter(f_in)
-                    logger.info(f"Detected delimiter for {file_name}: '{delimiter}'")
-                    dfs.append(
-                        pd.read_csv(
-                            f_in,
-                            delimiter=delimiter,
-                            encoding="utf-8",
-                            quotechar='"',
-                            low_memory=False,
-                        )
-                    )
-            return dfs
+            return [
+                _read_delimited(z, file_name, fixed_width=fixed_width)
+                for file_name in csv_files
+            ]
 
         else:
             raise ValueError("No parquet, csv, or txt files found in the zip archive.")
@@ -1317,6 +1382,7 @@ def _consume_bulk_zip(
     use_raw_cache: bool,
     manager: typing.Any,  # CacheManager | None — typed loosely to avoid an import cycle here
     url_key: str,
+    fixed_width: bool = False,
 ) -> pd.DataFrame | None | typing.Iterator[pd.DataFrame]:
     """Run extraction with cleanup tied to the no-cache temp file lifecycle.
 
@@ -1347,6 +1413,7 @@ def _consume_bulk_zip(
             response_content=zip_path,
             save_to_path=save_to_path,
             as_iterator=as_iterator,
+            fixed_width=fixed_width,
         )
     except zipfile.BadZipFile:
         if manager is not None:
@@ -1566,6 +1633,7 @@ def _bulk_download_parquet(
     use_raw_cache: bool = True,
     offline: bool = False,
     probe: BulkProbe,
+    fixed_width: bool = False,
 ) -> pd.DataFrame | None | typing.Iterator[pd.DataFrame]:
     """Download and read a bulk file. `bulk_download_parquet` documents the rest.
 
@@ -1574,6 +1642,7 @@ def _bulk_download_parquet(
             version `bulk_download_parquet` calls `version`. When OECD refused
             the probe, the mirror's token may stand in for it and refresh an
             older cached copy.
+        fixed_width: As in `_read_delimited`. Not applied to an offline read.
     """
     if offline:
         return _read_cached_bulk_file(
@@ -1664,6 +1733,7 @@ def _bulk_download_parquet(
         use_raw_cache=use_raw_cache,
         manager=manager,
         url_key=url_key,
+        fixed_width=fixed_width,
     )
 
 

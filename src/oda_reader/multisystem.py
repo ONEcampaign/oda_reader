@@ -108,7 +108,7 @@ def download_multisystem(
         filters (dict): Optional filters to pass to the download.
         pre_process (bool): Whether to preprocess the data. Defaults to True. Preprocessing makes it comply with the .stat schema.
         dotstat_codes (bool): Whether to convert the donor codes to the .stat schema.
-        dataflow_version (str | None): The dataflow version to read. Defaults to the latest published version.
+        dataflow_version (str | None): The dataflow version to read. Defaults to the latest version with data.
 
     Returns:
         pd.DataFrame: The multisystem data.

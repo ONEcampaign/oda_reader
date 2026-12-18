@@ -265,6 +265,23 @@ us_nga = download_cpa(
 
 The available filters match the CRS and can be listed with `get_available_filters("cpa")`.
 
+`download_cpa()` and `download_cpa_file()` both read the OECD's current CPA measure, which is derived from the CRS alone. The files apply it to every year from 2010. The OECD also has an older dataset with almost the same name (`DSD_DAC2@DF_CPA`, 2000 to 2022), which uses the previous method and which ODA Reader does not read. The OECD says the two measures should not be presented together in one time series.
+
+OECD's API holds CPA for recent years only (2022 to 2024 in December 2026) and can time out on a large query. It also publishes one file per year, from 2010 on, which `download_cpa_file()` downloads:
+
+```python
+from oda_reader import download_cpa_file
+
+cpa_2015 = download_cpa_file(year=2015)
+
+# Or save to disk (a folder)
+download_cpa_file(year=2015, save_to_path="./data/")
+```
+
+The USD columns are in millions, as in `download_cpa()` and the CRS files. The OECD publishes the files in thousands, and the reader converts them. The file's column names are PascalCase, such as `DonorCode`. If the OECD refuses the download, register a browser download with `register_bulk_file()` and call `download_cpa_file()` again. `bulk_download_parquet()` returns the file as published, in thousands.
+
+The OECD updates the API and the files separately, so they can hold different data for the same year. In December 2026 the API's data was from 16 December and the files were from 8 October, and 2024 gross disbursements were 0.3% higher in the API. Use `download_cpa()` for the newest figures of the years it holds.
+
 ## Multisystem: members' use of the multilateral system
 
 **What it contains**: Data on how DAC members use the multilateral aid system, including core contributions to multilateral organisations and earmarked funding.

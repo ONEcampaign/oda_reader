@@ -1,5 +1,36 @@
 # Changelog for oda_reader
 
+## 1.18.0 (2026-12-18)
+
+- **Adds `download_cpa_file(year)`, which downloads the OECD's Country Programmable Aid file for
+  one year, from 2010 on.** The API that `download_cpa()` reads holds 2022 to 2024. The OECD publishes
+  the files in thousands of dollars, and the reader converts them to millions, the unit of the API
+  and the CRS files. A file with a record of more or fewer fields than its header is refused, since
+  the OECD has published such files and their columns cannot be trusted. Closes #39.
+
+- **A yearly CRS or zipped CSV bulk file whose records are wider than its header is refused.** pandas
+  took the first field as the index and moved every other value one column to the left.
+
+- **Downloads read the newest dataflow version that has data.** The OECD publishes a new dataflow
+  version before it loads the version's data, and until then a query for it answers 404. The
+  OECD listed Multisystem 1.8 with no data while 1.7 held the dataset, so `download_multisystem()`
+  raised `ConnectionError`. A lookup of the latest version now reads the dataflow's content
+  constraint, which names the version whose data is loaded. This adds one request per dataflow a
+  day. When the constraint cannot be read, the last version known to have data is used, else the
+  newest one published. A warning is logged and the OECD is asked again after five minutes. An explicit `dataflow_version` is read as given. The bulk readers still take
+  the current files from the newest version published, whether or not it has data.
+
+- **API queries read data the OECD has replaced under the same version.** `download_dac1()` and the
+  other API readers kept each processed result until `clear_cache()`, so a later load of data never
+  reached a call made before it. The OECD loaded new CPA data on 16 December 2026 and left the version at
+  1.6. The content constraint dates each load, and a result from before the latest load is now
+  read again. The date is looked up once a day, and `clear_version_cache()` looks it up at once.
+  A result is kept for at most seven days, and expired ones are deleted from disk.
+
+- **A 404 for a version with no data yet is no longer cached.** It was kept for seven days, so a
+  call kept failing after the OECD loaded the data. The error now says the data is not loaded. A
+  cached 404 for a version the OECD had not published is asked again.
+
 ## 1.17.0 (2026-12-14)
 
 - **Falls back to a mirror of the bulk files when OECD's file server refuses a download.** A

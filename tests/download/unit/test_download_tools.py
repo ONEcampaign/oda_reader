@@ -78,6 +78,7 @@ class TestDownloadWithMocks:
                 "Could not find Dataflow and/or DSD related with this data request",
                 "clear_version_cache",
             ),
+            ("Dataflow '...' doesn't contain a mapping set", "has not loaded its data"),
         ],
     )
     def test_get_data_from_api_404_raises_without_retry(self, mocker, body, message):
@@ -93,8 +94,23 @@ class TestDownloadWithMocks:
 
         assert mock_get_response.call_count == 1
         assert url in str(error.value)
-        if body == "NoRecordsFound":
+        if "Could not find" not in body:
             assert "clear_version_cache" not in str(error.value)
+
+    def test_get_data_from_api_rereads_a_cached_no_data_404(
+        self, mocker, sample_csv_response
+    ):
+        """Versions up to 1.17.0 cached it for a week, and the data may be there."""
+        mock_get_response = mocker.patch(
+            "oda_reader.common._get_response_text",
+            side_effect=[
+                (404, "Dataflow '...' doesn't contain a mapping set", True),
+                (200, sample_csv_response, False),
+            ],
+        )
+
+        assert get_data_from_api("https://example.com/data") == sample_csv_response
+        assert mock_get_response.call_args.kwargs["force_refresh"] is True
 
     def test_get_data_from_api_not_set_retries_on_dcd_public(
         self, mocker, sample_csv_response
@@ -222,6 +238,13 @@ class TestDownload:
             )
 
         fetch.assert_not_called()
+
+
+def _zip_of(text: str) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("data.txt", text)
+    return buffer.getvalue()
 
 
 @pytest.mark.unit
@@ -428,6 +451,53 @@ class TestFileTypeAutoDetection:
         assert saved_files[0].suffix == ".parquet"
         df = pd.read_parquet(saved_files[0])
         assert len(df) == 2
+
+    @pytest.mark.parametrize("mode", ["frame", "iterator", "save"])
+    @pytest.mark.parametrize(
+        "records",
+        ["extra|1|10|a\nextra|2|20|b\n", "extra|1|10|\nextra|2|20|\n"],
+        ids=["filled", "blank last field"],
+    )
+    def test_records_wider_than_the_header_are_refused(
+        self, mocker, tmp_path, mode, records
+    ):
+        """pandas would take the first field as the index and shift the rest.
+
+        The OECD published the file this way, so the cached copy is kept.
+        """
+        payload = tmp_path / "data.zip"
+        payload.write_bytes(_zip_of("id|value|note\n" + records))
+        manager = mocker.Mock()
+
+        with pytest.raises(ValueError):
+            list(
+                dt._consume_bulk_zip(
+                    zip_path=payload,
+                    url="https://x/data.zip",
+                    save_to_path=tmp_path / "out" if mode == "save" else None,
+                    as_iterator=mode == "iterator",
+                    use_raw_cache=True,
+                    manager=manager,
+                    url_key="key",
+                )
+            )
+
+        manager.discard.assert_not_called()
+
+    def test_short_records_are_read_unless_the_width_is_fixed(self):
+        """The CRS 2024 file has a few, and CPA files are read with a fixed width."""
+        content = _zip_of("id|value|note\n1|10|a\n2|20\n\n")
+
+        (df,) = _save_or_return_parquet_files_from_content(content)
+        assert df["value"].tolist() == [10, 20]
+        with pytest.raises(ValueError):
+            _save_or_return_parquet_files_from_content(content, fixed_width=True)
+
+    def test_blank_lines_fit_a_fixed_width(self):
+        content = _zip_of("id|value\n1|10\n\n2|20\n\n")
+
+        (df,) = _save_or_return_parquet_files_from_content(content, fixed_width=True)
+        assert df["value"].tolist() == [10, 20]
 
     def test_raises_on_empty_zip(self):
         """Test that ValueError is raised when zip has no valid files."""
