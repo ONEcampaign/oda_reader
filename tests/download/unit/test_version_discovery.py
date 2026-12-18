@@ -2,6 +2,7 @@
 
 import io
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -12,6 +13,7 @@ from urllib3 import HTTPResponse
 from oda_reader import _http_primitives
 from oda_reader.download import version_discovery
 from oda_reader.download.version_discovery import (
+    LATEST_PUBLISHED,
     DataflowStructure,
     _build_metadata_url,
     _parse_dataflow_structure,
@@ -173,6 +175,10 @@ class TestParseDataflowStructure:
 # ---------------------------------------------------------------------------
 
 
+# The `validFrom` of constraint_dac1.json.
+DAC1_LOADED = datetime(2026, 10, 8, 12, 45, 24, tzinfo=UTC)
+
+
 def _constraint(*versions: str) -> str:
     """The OECD's DAC1 content constraint, attached to *versions*."""
     payload = json.loads(_fixture("constraint_dac1.json"))
@@ -188,7 +194,9 @@ def mock_http(mocker, monkeypatch):
 
     The constraint lookup is patched out. `TestDataVersion` covers it.
     """
-    mocker.patch.object(version_discovery, "_data_version", return_value="latest")
+    mocker.patch.object(
+        version_discovery, "_loaded_data", return_value=("latest", None)
+    )
     monkeypatch.setattr(version_discovery, "_structure_cache", {})
     monkeypatch.setattr(version_discovery, "_bypass_http_cache_until_resolved", False)
     get = mocker.patch("oda_reader.download.version_discovery.get_response_text")
@@ -217,7 +225,7 @@ class TestResolveDataflow:
         [
             (
                 DAC1,
-                None,
+                LATEST_PUBLISHED,
                 "https://sdmx.oecd.org/public/rest/dataflow/OECD.DCD.FSD"
                 "/DSD_DAC1@DF_DAC1/latest?references=datastructure",
             ),
@@ -229,19 +237,19 @@ class TestResolveDataflow:
             ),
             (
                 CRS,
-                None,
+                LATEST_PUBLISHED,
                 "https://sdmx.oecd.org/dcd-public/rest/dataflow/OECD.DCD.FSD"
                 "/DSD_CRS@DF_CRS/latest?references=datastructure",
             ),
             (
                 "DSD_MULTI@DF_MULTI",
-                None,
+                LATEST_PUBLISHED,
                 "https://sdmx.oecd.org/dcd-public/rest/dataflow/OECD.DCD.FSD"
                 "/DSD_MULTI@DF_MULTI/latest?references=datastructure",
             ),
             (
                 "DSD_CPA@DF_CRS_CPA",
-                None,
+                LATEST_PUBLISHED,
                 "https://sdmx.oecd.org/dcd-public/rest/dataflow/OECD.DCD.FSD"
                 "/DSD_CPA@DF_CRS_CPA/latest?references=datastructure",
             ),
@@ -264,8 +272,8 @@ class TestResolveDataflow:
         assert resolve_dataflow(DAC1, "1.5") is pinned
         assert mock_http.call_count == 2
 
-    def test_latest_re_resolved_after_a_day_explicit_kept(self, mock_http, clock):
-        """A long-lived process sees a release, and a pinned version stays fixed."""
+    def test_re_resolved_after_a_day(self, mock_http, clock):
+        """A long-lived process sees a release and newly loaded data."""
         resolve_dataflow(DAC1)
         resolve_dataflow(DAC1, "1.8")
 
@@ -276,8 +284,18 @@ class TestResolveDataflow:
         clock.return_value = 86400.0
         resolve_dataflow(DAC1)
         resolve_dataflow(DAC1, "1.8")
-        assert mock_http.call_count == 3
-        assert mock_http.call_args.args[0] == _build_metadata_url(DAC1, None)
+        assert mock_http.call_count == 4
+
+    @pytest.mark.parametrize("version", [None, "1.8"])
+    def test_cached_failure_is_asked_again(self, mock_http, version):
+        """A 404 cached before the OECD published the version ends with it."""
+        mock_http.side_effect = [
+            (404, "Not found", True),
+            (200, _fixture("structure_dac1_latest.xml"), False),
+        ]
+
+        assert resolve_dataflow(DAC1, version).version == "1.8"
+        assert _force_refresh_flags(mock_http) == [False, True]
 
     @pytest.mark.parametrize(
         ("version", "match"),
@@ -330,17 +348,46 @@ class TestDataVersion:
         ]
         assert _force_refresh_flags(http) == [True, True]
 
-    def test_explicit_version_reads_no_constraint(self, http):
-        http.return_value = (200, _fixture("structure_dac1_1.5.xml"), False)
+    def test_bulk_lookup_reads_the_newest_version_published(self, http):
+        """A new version's annotations list the current files before it has data."""
+        http.return_value = (200, _fixture("structure_dac1_latest.xml"), False)
 
-        resolve_dataflow(DAC1, "1.5")
-
+        assert discover_latest_version(DAC1) == "1.8"
         http.assert_called_once()
+        assert http.call_args.args[0] == _build_metadata_url(DAC1, LATEST_PUBLISHED)
+
+    @pytest.mark.parametrize(
+        ("version", "structure", "loaded"),
+        [
+            (None, "structure_dac1_latest.xml", DAC1_LOADED),
+            ("1.8", "structure_dac1_latest.xml", DAC1_LOADED),
+            ("1.5", "structure_dac1_1.5.xml", None),
+        ],
+    )
+    def test_says_when_the_data_was_loaded(self, http, version, structure, loaded):
+        """The constraint dates the data of the version it names alone."""
+        http.side_effect = [
+            (200, _constraint("1.8"), False),
+            (200, _fixture(structure), False),
+        ]
+
+        assert resolve_dataflow(DAC1, version).data_loaded == loaded
+
+    def test_reads_the_version_of_a_constraint_without_a_date(self, http):
+        payload = json.loads(_constraint("1.5"))
+        del payload["data"]["contentConstraints"][0]["validFrom"]
+        http.return_value = (200, json.dumps(payload), False)
+
+        assert version_discovery._loaded_data(DAC1, force_refresh=False) == (
+            "1.5",
+            None,
+        )
 
     def test_reads_the_highest_version_with_data(self, http):
         http.return_value = (200, _constraint("1.9", "1.10"), False)
 
-        assert version_discovery._data_version(DAC1, force_refresh=False) == "1.10"
+        loaded = version_discovery._loaded_data(DAC1, force_refresh=False)
+        assert loaded == ("1.10", DAC1_LOADED)
 
     @pytest.mark.parametrize(
         "unusable", [(404, "No Results Found"), (200, "<not json>")]
@@ -377,7 +424,7 @@ class TestDataVersion:
         ]
 
         assert resolve_dataflow(DAC1).version == "1.8"
-        assert http.call_args.args[0] == _build_metadata_url(DAC1, None)
+        assert http.call_args.args[0] == _build_metadata_url(DAC1, LATEST_PUBLISHED)
         assert "may have no data yet" in caplog.text
 
         clock.return_value = 299.0
@@ -439,7 +486,11 @@ class TestClearVersionCache:
 @pytest.mark.unit
 @pytest.mark.parametrize(
     ("dataflow_id", "version", "expire_after"),
-    [(DAC1, None, 86400), (CRS, None, 86400), (DAC1, "1.5", None)],
+    [
+        (DAC1, LATEST_PUBLISHED, 86400),
+        (CRS, LATEST_PUBLISHED, 86400),
+        (DAC1, "1.5", None),
+    ],
 )
 def test_latest_lookup_expires_after_one_day(
     temp_cache_dir, dataflow_id, version, expire_after
@@ -505,7 +556,7 @@ class TestRefresh:
     """`refresh=True` reads the OECD's current latest version."""
 
     def test_refresh_bypasses_cached_latest(self, mock_http):
-        resolve_dataflow(DAC1)
+        discover_latest_version(DAC1)
         mock_http.side_effect = [
             (200, _fixture("structure_dac1_1.5.xml"), False),
         ]

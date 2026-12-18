@@ -12,10 +12,12 @@ Architecture:
 This two-tier approach prevents cache explosion while maintaining correctness.
 """
 
+import contextlib
 import hashlib
 import json
 import logging
 import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +30,9 @@ from oda_reader._cache.config import (
 )
 
 logger = logging.getLogger(__name__)
+
+# An entry is read again from the API after a week, as the HTTP cache does.
+_MAX_AGE_SECONDS = 604800
 
 
 def _make_cache_key(
@@ -76,6 +81,10 @@ def _make_cache_key(
     return hashlib.sha256(params_json.encode()).hexdigest()[:16]
 
 
+def _is_expired(cache_file: Path) -> bool:
+    return time.time() - cache_file.stat().st_mtime > _MAX_AGE_SECONDS
+
+
 class DataFrameCache:
     """Simple file-based cache for processed DataFrames.
 
@@ -101,7 +110,7 @@ class DataFrameCache:
         dotstat_codes: bool,
         **kwargs: Any,
     ) -> pd.DataFrame | None:
-        """Get a cached DataFrame if it exists.
+        """Get a cached DataFrame if it exists and is at most seven days old.
 
         Args:
             dataflow_id: The dataflow identifier
@@ -128,7 +137,7 @@ class DataFrameCache:
 
         cache_file = self.cache_dir / f"{cache_key}.parquet"
 
-        if cache_file.exists():
+        if cache_file.exists() and not _is_expired(cache_file):
             try:
                 logger.info(f"Loading DataFrame from cache (key: {cache_key})")
                 return pd.read_parquet(cache_file)
@@ -150,7 +159,7 @@ class DataFrameCache:
         dotstat_codes: bool,
         **kwargs: Any,
     ) -> None:
-        """Cache a processed DataFrame.
+        """Cache a processed DataFrame and delete the entries that have expired.
 
         Args:
             df: The DataFrame to cache
@@ -187,6 +196,11 @@ class DataFrameCache:
         except Exception as e:
             tmp_path.unlink(missing_ok=True)
             logger.warning(f"Failed to cache DataFrame: {e}")
+
+        for entry in self.cache_dir.glob("*.parquet"):
+            with contextlib.suppress(OSError):
+                if _is_expired(entry):
+                    entry.unlink(missing_ok=True)
 
     def clear(self) -> None:
         """Clear all cached DataFrames."""

@@ -13,11 +13,19 @@
   raised `ConnectionError`. A lookup of the latest version now reads the dataflow's content
   constraint, which names the version whose data is loaded. This adds one request per dataflow a
   day. When the constraint cannot be read, the latest version is used for five minutes and a
-  warning is logged.
-  An explicit `dataflow_version` is read as given.
+  warning is logged. An explicit `dataflow_version` is read as given. The bulk readers still take
+  the current files from the newest version published, whether or not it has data.
+
+- **API queries read data the OECD has replaced under the same version.** `download_dac1()` and the
+  other API readers kept each processed result until `clear_cache()`, so a later load of data never
+  reached a call made before it. The OECD loaded new CPA data on 16 December 2026 and left the version at
+  1.6. The content constraint dates each load, and a result from before the latest load is now
+  read again. The date is looked up once a day, and `clear_version_cache()` looks it up at once.
+  A result is kept for at most seven days, and expired ones are deleted from disk.
 
 - **A 404 for a version with no data yet is no longer cached.** It was kept for seven days, so a
-  call kept failing after the OECD loaded the data. The error now says the data is not loaded.
+  call kept failing after the OECD loaded the data. The error now says the data is not loaded. A
+  cached 404 for a version the OECD had not published is asked again.
 
 ## 1.17.0 (2026-12-14)
 

@@ -13,6 +13,7 @@ import re
 import time
 from collections import deque
 from collections.abc import Callable
+from datetime import datetime
 from importlib.metadata import version
 from typing import cast
 from urllib.parse import urljoin, urlsplit
@@ -208,7 +209,11 @@ def _get_http_session() -> requests_cache.CachedSession:
 
 
 def get_response_text(
-    url: str, headers: dict, *, force_refresh: bool = False
+    url: str,
+    headers: dict,
+    *,
+    force_refresh: bool = False,
+    newer_than: datetime | None = None,
 ) -> tuple[int, str, bool]:
     """GET request returning status code, text content, and cache hit status.
 
@@ -222,9 +227,15 @@ def get_response_text(
             fresh response. Used to recover from a stale cached response
             that keeps pointing at a dead resource between the cache's
             normal expiry.
+        newer_than: If given, a response cached before this time is fetched
+            again.
 
     Returns:
         tuple[int, str, bool]: Status code, text content, and whether from cache.
+
+    Raises:
+        requests.RequestException: If a response older than *newer_than* cannot
+            be fetched again.
     """
     API_RATE_LIMITER.wait()
 
@@ -234,6 +245,14 @@ def get_response_text(
             session.get, url, headers, force_refresh=force_refresh
         )
         from_cache = getattr(response, "from_cache", False)
+        if (
+            from_cache
+            and newer_than is not None
+            and cast(requests_cache.CachedResponse, response).created_at < newer_than
+        ):
+            logger.info(f"Cached before the OECD loaded new data, so refetched: {url}")
+            response = _get_same_origin(session.get, url, headers, force_refresh=True)
+            from_cache = getattr(response, "from_cache", False)
         if from_cache:
             logger.info(f"Loading data from HTTP cache: {url}")
         else:

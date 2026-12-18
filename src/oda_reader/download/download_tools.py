@@ -510,7 +510,9 @@ def download(
     # Get the url
     url = qb.set_time_period(start=start_year, end=end_year).build_query()
 
-    # Check DataFrame cache first (includes preprocessing params in key)
+    # Check DataFrame cache first. The key includes the preprocessing params and
+    # when the OECD loaded the data, so data it replaces under the same version
+    # is read again.
     df_cache = dataframe_cache()
     cached_df = df_cache.get(
         dataflow_id=dataflow_id,
@@ -518,6 +520,7 @@ def download(
         url=url,
         pre_process=pre_process,
         dotstat_codes=dotstat_codes,
+        data_loaded=structure.data_loaded,
     )
 
     if cached_df is not None:
@@ -525,7 +528,9 @@ def download(
         return cached_df
 
     # Cache miss - fetch from API (HTTP layer may still cache)
-    df = api_response_to_df(url=url, read_csv_options=df_options)
+    df = api_response_to_df(
+        url=url, read_csv_options=df_options, newer_than=structure.data_loaded
+    )
 
     # Preprocess the data
     if pre_process:
@@ -543,6 +548,7 @@ def download(
         url=url,
         pre_process=pre_process,
         dotstat_codes=dotstat_codes,
+        data_loaded=structure.data_loaded,
     )
 
     logger.info("Data processed and cached.")

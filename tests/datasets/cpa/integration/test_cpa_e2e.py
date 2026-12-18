@@ -14,13 +14,13 @@ class TestCPAIntegration:
         """Test CPA raw API query returns project-level data."""
         enable_http_cache()
 
-        # Small query: US CPA data for 2022.
+        # Small query: Ireland's CPA data for 2022. The US takes the OECD minutes.
         # CPA defaults to microdata=True (MD_DIM=DD, project-level).
         # Using pre_process=False and dotstat_codes=False to test raw API output.
         df = download_cpa(
             start_year=2022,
             end_year=2022,
-            filters={"donor": "USA"},
+            filters={"donor": "IRL"},
             pre_process=False,
             dotstat_codes=False,
         )
@@ -57,7 +57,7 @@ class TestCPAIntegration:
         df = download_cpa(
             start_year=2022,
             end_year=2022,
-            filters={"donor": "USA"},
+            filters={"donor": "IRL"},
         )
 
         assert df is not None

@@ -76,7 +76,7 @@ jobs:
 
       - name: Integration tests
         if: github.event_name == 'pull_request' && matrix.python-version == '3.12' && matrix.os == 'ubuntu-latest'
-        run: uv run pytest tests/ -v
+        run: uv run pytest tests/ -v -m integration
         env:
           ODA_READER_CACHE_DIR: ${{ runner.temp }}/oda_cache
 
