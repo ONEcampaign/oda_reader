@@ -195,7 +195,7 @@ def mock_http(mocker, monkeypatch):
     The constraint lookup is patched out. `TestDataVersion` covers it.
     """
     mocker.patch.object(
-        version_discovery, "_loaded_data", return_value=("latest", None)
+        version_discovery, "_loaded_data", return_value=(("latest", None), True)
     )
     monkeypatch.setattr(version_discovery, "_structure_cache", {})
     monkeypatch.setattr(version_discovery, "_bypass_http_cache_until_resolved", False)
@@ -378,29 +378,12 @@ class TestDataVersion:
         del payload["data"]["contentConstraints"][0]["validFrom"]
         http.return_value = (200, json.dumps(payload), False)
 
-        assert version_discovery._loaded_data(DAC1, force_refresh=False) == (
-            "1.5",
-            None,
-        )
+        assert version_discovery._read_constraint(DAC1) == ("1.5", None)
 
     def test_reads_the_highest_version_with_data(self, http):
         http.return_value = (200, _constraint("1.9", "1.10"), False)
 
-        loaded = version_discovery._loaded_data(DAC1, force_refresh=False)
-        assert loaded == ("1.10", DAC1_LOADED)
-
-    @pytest.mark.parametrize(
-        "unusable", [(404, "No Results Found"), (200, "<not json>")]
-    )
-    def test_unusable_cached_constraint_is_read_again(self, http, unusable):
-        http.side_effect = [
-            (*unusable, True),
-            (200, _constraint("1.5"), False),
-            (200, _fixture("structure_dac1_1.5.xml"), False),
-        ]
-
-        assert resolve_dataflow(DAC1).version == "1.5"
-        assert _force_refresh_flags(http) == [False, True, False]
+        assert version_discovery._read_constraint(DAC1) == ("1.10", DAC1_LOADED)
 
     @pytest.mark.parametrize(
         "answer",
@@ -418,6 +401,7 @@ class TestDataVersion:
         clock = mocker.patch.object(version_discovery, "monotonic", return_value=0.0)
         http.side_effect = [
             answer,
+            answer,
             (200, _fixture("structure_dac1_latest.xml"), False),
             (200, _constraint("1.5"), False),
             (200, _fixture("structure_dac1_1.5.xml"), False),
@@ -431,6 +415,7 @@ class TestDataVersion:
         assert resolve_dataflow(DAC1).version == "1.8"
         clock.return_value = 301.0
         assert resolve_dataflow(DAC1).version == "1.5"
+        assert _force_refresh_flags(http) == [False, False, False, True, True]
 
 
 # ---------------------------------------------------------------------------
