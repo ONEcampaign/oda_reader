@@ -4,7 +4,12 @@ For each dataset in ``BULK_DATASETS`` the script first reads OECD's current
 release of the dataset from the SDMX API: the dataflow's "actual" content
 constraint, identified by its version, ``validFrom`` and observation count.
 OECD changes that constraint when it publishes the dataset, about three times
-a year.
+a year. An edge cache in front of the ``dcd-public`` host, which serves CRS and
+Multisystem, can answer with a constraint up to 30 days old. The script finds a
+new version past it by asking for the versions that could follow. When OECD
+reloads a dataset's data under an unchanged version, the script can keep
+reading the older ``validFrom`` for up to 30 days, and the mirror keeps its
+file until then.
 
 When the manifest records that the mirror's copy was confirmed for that
 release, the entry carries OECD's Last-Modified date, and the bucket holds
@@ -14,17 +19,22 @@ stamps the entry's ``checked_at`` and sends no request to OECD's file server.
 entry lacks Last-Modified, so an entry without it is probed, and an unchanged
 token keeps it confirmed, stamps ``checked_at`` and records the date.
 
-Otherwise it resolves OECD's bulk-file URL and probes its version token. A
-new token, or an object missing from the bucket, means a download: the script
-checks that the file is a whole zip or parquet file, uploads it to
+Otherwise it resolves OECD's bulk-file URL and probes its version token. The
+file server's edge cache can hold a replaced file for days, so the probe and
+the download add a ``refresh`` parameter holding the time to the URL, an
+address the edge has no copy for. The manifest and the staged metadata name
+the URL without it.
+
+A new token, or an object missing from the bucket, means a download: the
+script checks that the file is a whole zip or parquet file, uploads it to
 ``oecd/<dataset>/<sha256><ext>``, replaces the entry, and confirms the entry
 for the release. When the bucket already holds that object it is copied onto
 itself in place of the upload, so its write time is new and a prune keeps it.
 An unchanged token means OECD's file server may not have regenerated the file
 yet. The dataset stays unconfirmed, and later runs probe again, until
-`RELEASE_GRACE` after the refresher first read the release; an unchanged token
-after that is confirmed with a warning. It writes the manifest last. A refresh
-deletes nothing, so a replaced object stays in the bucket until a prune
+`RELEASE_GRACE` after the refresher first read the release. An unchanged token
+after that is confirmed with a warning. The script writes the manifest last. A
+refresh deletes nothing, so a replaced object stays in the bucket until a prune
 removes it.
 
 The manifest records the release on each entry in two fields that
@@ -55,10 +65,10 @@ SDMX API refused the release read, OECD's file server refused the probe or
 the download, or anything else went wrong. When OECD's file server refused a
 release the entry's record does not name, the record takes that release,
 unconfirmed, with ``first_seen`` set, so `RELEASE_GRACE` counts from the
-first run that read it. The script refreshes the other
-datasets, writes the manifest, and exits 1. A run that publishes the manifest
-with every dataset current prints one JSON line to standard output whose
-``event`` is ``oda_mirror_current``. The Cloud Run alert
+first run that read it. The script refreshes the other datasets, writes the
+manifest, and exits 1. A run that publishes the manifest with every dataset
+current prints one JSON line to standard output whose ``event`` is
+``oda_mirror_current``. The Cloud Run alert
 ``oda-mirror-refresh mirror not confirmed current`` counts these lines.
 
 OECD's file server often refuses one request from Cloud Run and serves the
@@ -96,21 +106,22 @@ OECD has not served the new file yet and exits `EXIT_WAITING` when it staged
 nothing else.
 
 ``--ingest-staged`` then runs in the Cloud Run job ``oda-mirror-ingest``,
-which alone with the hourly job holds the R2 credentials. Under the lease it lists each dataset's staged objects, newest
-first, and applies the first one that passes every check: its name and
-metadata, OECD's URL and current release as the job reads them, and for a
-file its size, SHA-256 and zip or parquet format. A file is stored and
-recorded as a download would be. A confirmation is applied as an unchanged
-token, with the same `RELEASE_GRACE`, and only when the manifest entry holds
-the confirmed token. Either sets ``checked_at`` to the stage time: the
-``staged-at`` metadata, or the object's creation time when that is earlier
-or missing. An object staged before the entry's ``checked_at`` is skipped,
-since a later run has confirmed the entry and applying the object could roll
-it back. After the manifest is published, the ingest deletes the staged
-objects it applied, the older ones they superseded, the ones it skipped, and
-the ones it rejected. A dataset with nothing staged is current when the manifest confirms
-it, as in a refresh. The job cannot check staged bytes against OECD, so the
-trust in them rests on who may write the staging bucket and on these checks.
+which alone with the hourly job holds the R2 credentials. Under the lease it
+lists each dataset's staged objects, newest first, and applies the first one
+that passes every check: its name and metadata, OECD's URL and current release
+as the job reads them, and for a file its size, SHA-256 and zip or parquet
+format. A file is stored and recorded as a download would be. A confirmation is
+applied as an unchanged token, with the same `RELEASE_GRACE`, and only when the
+manifest entry holds the confirmed token. Either sets ``checked_at`` to the
+stage time, which is the ``staged-at`` metadata, or the object's creation time
+when that is earlier or missing. An object staged before the entry's
+``checked_at`` is skipped, since a later run has confirmed the entry and
+applying the object could roll it back. After the manifest is published, the
+ingest deletes the staged objects it applied, the older ones they superseded,
+the ones it skipped, and the ones it rejected. A dataset with nothing staged is
+current when the manifest confirms it, as in a refresh. The job cannot check
+staged bytes against OECD, so the trust in them rests on who may write the
+staging bucket and on these checks.
 
 Usage:
     uv run --group mirror python -m scripts.mirror.refresh_oecd_mirror
@@ -125,7 +136,7 @@ Usage:
     uv run --group mirror python -m scripts.mirror.refresh_oecd_mirror --status
 
 Environment:
-    R2_ACCOUNT_ID: Cloudflare account id; the S3 endpoint is
+    R2_ACCOUNT_ID: Cloudflare account id. The S3 endpoint is
         ``https://<R2_ACCOUNT_ID>.r2.cloudflarestorage.com``.
     R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY: An R2 API token with Object Read
         & Write on the bucket.
@@ -153,11 +164,10 @@ import typing
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 import requests
 
-from oda_reader._http_primitives import get_response_text
 from oda_reader.download.download_tools import (
     BULK_DATASETS,
     _extract_dataflow_id_from_flow_url,
@@ -181,7 +191,7 @@ from oda_reader.download.mirror import (
     manifest_url,
     parse_manifest,
 )
-from oda_reader.download.version_discovery import AGENCY_ID, sdmx_rest_host
+from oda_reader.download.version_discovery import find_newest_constraint
 from oda_reader.exceptions import (
     BulkDownloadChallengeError,
     BulkDownloadHTTPError,
@@ -234,10 +244,6 @@ REFUSAL_RETRY_BUDGET = timedelta(minutes=10)
 # OECD's file server to serve a new file. Bulk files appear within hours of
 # the API release, before or after it.
 RELEASE_GRACE = timedelta(days=3)
-# The REST resource that returns a dataflow's content constraints as SDMX-JSON,
-# and the id prefix of the "actual" constraint OECD keeps for each dataflow.
-_CONSTRAINT_ACCEPT = "application/vnd.sdmx.structure+json;version=1.0"
-_ACTUAL_CONSTRAINT_PREFIX = "CR_A_"
 _TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
 _OBJECT_CACHE_CONTROL = "public, max-age=31536000, immutable"
@@ -786,6 +792,7 @@ def _refresh(
     confirmed: dict[str, _Release] = {}
     refused: dict[str, _Release] = {}
     retries = _RefusalRetries(remaining=REFUSAL_RETRY_BUDGET.total_seconds())
+    releases: dict[str, _Release] = {}
 
     for dataset in datasets:
         try:
@@ -797,6 +804,7 @@ def _refresh(
                 records=records,
                 dry_run=dry_run,
                 retries=retries,
+                releases=releases,
             )
         except Exception as e:
             # One dataset's failure does not stop the others. The run still
@@ -952,6 +960,7 @@ def _refresh_dataset(
     records: dict[str, _ReleaseRecord],
     dry_run: bool,
     retries: _RefusalRetries,
+    releases: dict[str, _Release],
 ) -> _Release | None:
     """Bring *dataset*'s entry in *files* and *records* up to date with OECD, in place.
 
@@ -973,9 +982,9 @@ def _refresh_dataset(
             parquet file.
     """
     flow_url, label = BULK_DATASETS[dataset]
-    release = _read_release(flow_url)
+    release = _read_release(flow_url, releases=releases)
     url, label_release = _resolve_bulk_file(
-        flow_url, label, bypass_annotation_cache=True
+        flow_url, label, release.version, bypass_annotation_cache=True
     )
     now = _now()
     if _stamp_if_confirmed(
@@ -1008,15 +1017,16 @@ def _refresh_dataset(
 
     # A probe is one request, which `_probe_bulk_file` does not retry, so
     # any refusal is retried here.
+    address = _address_past_edge(url, at=now)
     started = _clock()
-    probe = _probe_bulk_file(url)
+    probe = _probe_bulk_file(address)
     attempt = 1
     while probe.refused and retries.wait(
         dataset, "version request", attempt, elapsed=_clock() - started
     ):
         attempt += 1
         started = _clock()
-        probe = _probe_bulk_file(url)
+        probe = _probe_bulk_file(address)
     probed = probe.token
     if probe.refused:
         raise refused("version request")
@@ -1056,7 +1066,7 @@ def _refresh_dataset(
         while True:
             started = _clock()
             try:
-                delivery = _stream_to_file(url, _DOWNLOAD_HEADERS, path)
+                delivery = _stream_to_file(address, _DOWNLOAD_HEADERS, path)
                 break
             except BulkDownloadHTTPError as e:
                 if not _refused(e):
@@ -1341,55 +1351,56 @@ def _first_seen(
     return now
 
 
-def _read_release(flow_url: str) -> _Release:
+def _address_past_edge(url: str, *, at: datetime) -> str:
+    """*url* with the time *at* in a ``refresh`` parameter.
+
+    The edge cache of OECD's file server keeps one copy per address and can
+    serve an old one for days. It has no copy for a new address, so OECD's own
+    server answers. The probe and the download of a dataset share one address,
+    so both see the same file.
+    """
+    parts = urlsplit(url)
+    refresh = f"refresh={int(at.timestamp())}"
+    query = f"{parts.query}&{refresh}" if parts.query else refresh
+    return urlunsplit(parts._replace(query=query))
+
+
+def _read_release(flow_url: str, *, releases: dict[str, _Release]) -> _Release:
     """OECD's current release of the dataflow at *flow_url*.
 
-    Reads the dataflow's actual content constraint, ``CR_A_<dataflow id>``,
-    from the SDMX REST host that serves the dataflow, past the HTTP cache.
-    The request goes through ``oda_reader``'s rate limiter.
+    Reads the dataflow's newest actual content constraint with
+    `find_newest_constraint`, past the HTTP cache. *releases* holds the
+    releases this run has read, by dataflow id, so datasets that share a
+    dataflow share one read. A failed read is not kept.
 
     Raises:
-        RefreshError: If the API answers with an error or only a cached
-            response is available, or the answer holds no actual constraint
-            with a version and ``validFrom``.
+        RefreshError: If OECD's answers do not settle which constraint is the
+            newest, or it lacks a version or ``validFrom``.
     """
     dataflow_id = _extract_dataflow_id_from_flow_url(flow_url)
     if dataflow_id is None:
         raise RefreshError(f"{flow_url} names no dataflow.")
-    constraint_id = _ACTUAL_CONSTRAINT_PREFIX + dataflow_id
-    url = (
-        f"{sdmx_rest_host(dataflow_id)}contentconstraint/{AGENCY_ID}/"
-        f"{constraint_id}/latest"
-    )
-    status, text, from_cache = get_response_text(
-        url, headers={"Accept": _CONSTRAINT_ACCEPT}, force_refresh=True
-    )
-    # With the API down, the HTTP cache may answer with an old response.
-    if from_cache:
-        raise RefreshError(f"The SDMX API did not answer {url}.")
-    if status != 200:
-        raise RefreshError(f"The SDMX API answered {url} with HTTP {status}.")
-    try:
-        constraints = json.loads(text)["data"]["contentConstraints"]
-        constraint = next(
-            c
-            for c in constraints
-            if c.get("id") == constraint_id and c.get("type") == "Actual"
-        )
-        version, valid_from = constraint["version"], constraint["validFrom"]
-        annotations = constraint.get("annotations") or []
-    except (ValueError, KeyError, TypeError, AttributeError, StopIteration) as e:
+    if dataflow_id in releases:
+        return releases[dataflow_id]
+    lookup = find_newest_constraint(dataflow_id, force_refresh=True)
+    if not lookup.confirmed or lookup.constraint is None:
         raise RefreshError(
-            f"{url} holds no actual content constraint {constraint_id}."
-        ) from e
+            f"Could not read OECD's current release of {dataflow_id}: {lookup.problem}"
+        )
+    version = lookup.constraint.get("version")
+    valid_from = lookup.constraint.get("validFrom")
     if not isinstance(version, str) or not isinstance(valid_from, str):
         raise RefreshError(
-            f"{constraint_id} at {url} has version {version!r} and validFrom "
-            f"{valid_from!r}; expected two strings."
+            f"The actual content constraint of {dataflow_id} has version "
+            f"{version!r} and validFrom {valid_from!r}; expected two strings."
         )
-    return _Release(
-        version=version, valid_from=valid_from, obs_count=_obs_count(annotations)
+    release = _Release(
+        version=version,
+        valid_from=valid_from,
+        obs_count=_obs_count(lookup.constraint.get("annotations")),
     )
+    releases[dataflow_id] = release
+    return release
 
 
 def _obs_count(annotations: object) -> int | None:
@@ -1615,10 +1626,15 @@ def stage_mirror(*, datasets: typing.Sequence[str], staging_bucket: str) -> Stag
     """
     files, records = _read_public_manifest()
     result = StageResult(staged=[], waiting=[], failed=[])
+    releases: dict[str, _Release] = {}
     for dataset in datasets:
         try:
             outcome = _stage_dataset(
-                dataset, files=files, records=records, staging_bucket=staging_bucket
+                dataset,
+                files=files,
+                records=records,
+                staging_bucket=staging_bucket,
+                releases=releases,
             )
         except Exception:
             logger.exception(f"{dataset}: staging failed.")
@@ -1645,6 +1661,7 @@ def _stage_dataset(
     files: dict[str, MirrorFile],
     records: dict[str, _ReleaseRecord],
     staging_bucket: str,
+    releases: dict[str, _Release],
 ) -> typing.Literal["staged", "current", "waiting"]:
     """Stage *dataset*'s file, or a confirmation of the mirror's copy.
 
@@ -1664,9 +1681,9 @@ def _stage_dataset(
             parquet file.
     """
     flow_url, label = BULK_DATASETS[dataset]
-    release = _read_release(flow_url)
+    release = _read_release(flow_url, releases=releases)
     url, _label_release = _resolve_bulk_file(
-        flow_url, label, bypass_annotation_cache=True
+        flow_url, label, release.version, bypass_annotation_cache=True
     )
     entry = files.get(url)
     record = records.get(url) if entry is not None else None
@@ -1679,7 +1696,8 @@ def _stage_dataset(
 
     # Taken before the probe, so it is no later than OECD's answer.
     staged_at = _now()
-    probe = _probe_bulk_file(url)
+    address = _address_past_edge(url, at=staged_at)
+    probe = _probe_bulk_file(address)
     if probe.refused:
         raise RefreshError(_stage_refusal(dataset, "version request", url))
     if probe.validator is None:
@@ -1730,7 +1748,7 @@ def _stage_dataset(
     with tempfile.TemporaryDirectory(prefix="oda-mirror-") as tmp:
         path = Path(tmp) / f"download{extension}"
         try:
-            delivery = _stream_to_file(url, _DOWNLOAD_HEADERS, path)
+            delivery = _stream_to_file(address, _DOWNLOAD_HEADERS, path)
         except BulkDownloadHTTPError as e:
             if not _refused(e):
                 raise
@@ -1910,6 +1928,7 @@ def _ingest(
     failed: list[str] = []
     confirmed: dict[str, _Release] = {}
     done: list[_StagedObject] = []
+    releases: dict[str, _Release] = {}
 
     for dataset in datasets:
         try:
@@ -1920,6 +1939,7 @@ def _ingest(
                 dataset=dataset,
                 files=files,
                 records=records,
+                releases=releases,
             )
         except Exception:
             logger.exception(
@@ -1965,6 +1985,7 @@ def _ingest_dataset(
     dataset: str,
     files: dict[str, MirrorFile],
     records: dict[str, _ReleaseRecord],
+    releases: dict[str, _Release],
 ) -> _IngestOutcome:
     """Apply the newest of *dataset*'s staged objects that passes every check.
 
@@ -1983,9 +2004,9 @@ def _ingest_dataset(
             or the bucket does not hold an object an entry names.
     """
     flow_url, label = BULK_DATASETS[dataset]
-    release = _read_release(flow_url)
+    release = _read_release(flow_url, releases=releases)
     url, label_release = _resolve_bulk_file(
-        flow_url, label, bypass_annotation_cache=True
+        flow_url, label, release.version, bypass_annotation_cache=True
     )
     now = _now()
     objects = sorted(

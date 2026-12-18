@@ -15,7 +15,7 @@ from collections import deque
 from collections.abc import Callable
 from datetime import datetime
 from importlib.metadata import version
-from typing import cast
+from typing import Any, cast
 from urllib.parse import urljoin, urlsplit
 
 import requests
@@ -159,15 +159,44 @@ def _get_bulk_stream_session() -> requests.Session:
 # HTTP cache session
 # ---------------------------------------------------------------------------
 
+
+class _NotCachedError(requests.RequestException):
+    """A request that may only be answered from the cache has no answer there."""
+
+
+class _NetworkSession(requests.Session):
+    """The session a `_HttpSession` sends through when its cache has no answer."""
+
+    def send(
+        self, request: requests.PreparedRequest, **kwargs: Any
+    ) -> requests.Response:
+        # requests-cache sends an `only_if_cached` request when the entry it
+        # holds was stored for other values of the headers named in `Vary`.
+        if "only-if-cached" in (request.headers or {}).get("Cache-Control", ""):
+            raise _NotCachedError(request=request)
+        return super().send(request, **kwargs)
+
+
+class _HttpSession(requests_cache.CachedSession, _NetworkSession):
+    """A cached session that sends nothing for an ``only_if_cached`` request."""
+
+
 # Global HTTP cache session (initialized lazily)
 _HTTP_SESSION: requests_cache.CachedSession | None = None
 _CACHE_ENABLED: bool = True
 
-# A latest-version lookup must see a new dataflow release within a day. An
-# explicit-version lookup never changes, so it keeps the 7-day default.
+# A latest-version lookup must see a new dataflow release within a day. A content
+# constraint says when its version's data was loaded, which changes when the OECD
+# loads it again, and its 404 ends when the OECD first loads the version. A
+# dataflow's explicit version never changes, so it keeps the 7-day default.
 _LATEST_DATAFLOW_URL = re.compile(
     r"/rest/dataflow/OECD\.DCD\.FSD/[^/?]+/latest\?references=datastructure$"
-    r"|/rest/contentconstraint/OECD\.DCD\.FSD/[^/?]+/latest$"
+    r"|/rest/contentconstraint/OECD\.DCD\.FSD/[^/?]+/[^/?]+$"
+)
+
+# The constraint that names the version with data.
+_LATEST_CONSTRAINT_URL = re.compile(
+    r"/rest/contentconstraint/OECD\.DCD\.FSD/[^/?]+/latest$"
 )
 
 # The 404 body of a data query on a dataflow version whose data the OECD has not
@@ -176,13 +205,14 @@ NO_DATA_LOADED = "doesn't contain a mapping set"
 
 
 def _is_cacheable(response: requests.Response) -> bool:
-    """False for a 404 that ends when the OECD loads a dataflow's data.
+    """False for a 404 that must not outlast the OECD loading a dataflow's data.
 
-    These are a data query on a version with no data yet, and a lookup of the
-    content constraint that names the version with data.
+    Such a 404 answers a data query on a version with no data yet, or a lookup
+    of the ``latest`` content constraint. The 404 of a numbered constraint is
+    cached for a day, so a search for a newer version runs once a day.
     """
     return response.status_code != 404 or not (
-        "/rest/contentconstraint/" in (response.url or "")
+        _LATEST_CONSTRAINT_URL.search(response.url or "")
         or NO_DATA_LOADED in response.text
     )
 
@@ -191,7 +221,7 @@ def _get_http_session() -> requests_cache.CachedSession:
     """Get or create the global HTTP cache session.
 
     Responses are cached for 7 days (604800 seconds), except latest-version
-    dataflow lookups, which expire after 1 day.
+    dataflow lookups and content constraints, which expire after 1 day.
     Uses filesystem backend to handle large responses (>2GB).
 
     Returns:
@@ -202,7 +232,7 @@ def _get_http_session() -> requests_cache.CachedSession:
     if _HTTP_SESSION is None:
         cache_path = str(get_http_cache_path())
 
-        _HTTP_SESSION = requests_cache.CachedSession(
+        _HTTP_SESSION = _HttpSession(
             cache_name=cache_path,
             backend="filesystem",
             expire_after=604800,  # 7 days
@@ -215,16 +245,86 @@ def _get_http_session() -> requests_cache.CachedSession:
     return _HTTP_SESSION
 
 
+def _read_cached(
+    url: str, headers: dict, **kwargs: Any
+) -> requests_cache.CachedResponse | None:
+    """Return the cached response to a GET of *url*, however old, or ``None``."""
+    try:
+        response = _get_http_session().get(
+            url, headers=headers, only_if_cached=True, **kwargs
+        )
+    except _NotCachedError:
+        return None
+    if response.status_code == 504:
+        return None
+    return cast(requests_cache.CachedResponse, response)
+
+
+def _get_through_cache(
+    url: str,
+    *,
+    headers: dict,
+    force_refresh: bool = False,
+    newer_than: datetime | None = None,
+    **kwargs: Any,
+) -> requests.Response:
+    """GET *url* from the HTTP cache, or with one rate-limited request.
+
+    An entry created before *newer_than* is fetched again, and a failed fetch
+    raises instead of falling back to it. An entry that has only expired is the
+    fallback.
+    """
+    if not force_refresh:
+        cached = _read_cached(url, headers, **kwargs)
+        if cached is not None:
+            outdated = newer_than is not None and cached.created_at < newer_than
+            if not outdated and not cached.is_expired:
+                return cached
+            force_refresh = outdated
+    API_RATE_LIMITER.wait()
+    return _get_http_session().get(
+        url, headers=headers, force_refresh=force_refresh, **kwargs
+    )
+
+
+def _get_uncached(url: str, **kwargs: Any) -> requests.Response:
+    """GET *url* with one rate-limited request."""
+    API_RATE_LIMITER.wait()
+    return requests.get(url, **kwargs)
+
+
+def _get_response(
+    url: str, headers: dict, **cache_options: Any
+) -> tuple[requests.Response, bool]:
+    """GET *url*, and say whether the response came from the HTTP cache.
+
+    *cache_options* are those of `_get_through_cache`.
+    """
+    if not _CACHE_ENABLED:
+        logger.info(f"Fetching data from API (cache disabled): {url}")
+        return _get_same_origin(_get_uncached, url, headers), False
+
+    response = _get_same_origin(_get_through_cache, url, headers, **cache_options)
+    from_cache = getattr(response, "from_cache", False)
+    if from_cache:
+        logger.info(f"Loading data from HTTP cache: {url}")
+    else:
+        logger.info(f"Fetching data from API: {url}")
+    return response, from_cache
+
+
 def get_response_text(
     url: str,
     headers: dict,
     *,
     force_refresh: bool = False,
     newer_than: datetime | None = None,
+    only_if_cached: bool = False,
 ) -> tuple[int, str, bool]:
     """GET request returning status code, text content, and cache hit status.
 
-    This call is subject to the global rate limiter and HTTP caching.
+    The answer comes from the HTTP cache when it holds one. Each request sent
+    takes a slot of the global rate limiter.
 
     Args:
         url: The URL to fetch.
@@ -236,6 +336,8 @@ def get_response_text(
             normal expiry.
         newer_than: If given, a response cached before this time is fetched
             again.
+        only_if_cached: If True, send no request. The answer is the cached
+            response, however old, or status 504 without one.
 
     Returns:
         tuple[int, str, bool]: Status code, text content, and whether from cache.
@@ -244,38 +346,23 @@ def get_response_text(
         requests.RequestException: If a response older than *newer_than* cannot
             be fetched again.
     """
-    API_RATE_LIMITER.wait()
+    if only_if_cached:
+        cached = _read_cached(url, headers) if _CACHE_ENABLED else None
+        if cached is None:
+            return 504, "", False
+        return cached.status_code, cached.text, True
 
-    if _CACHE_ENABLED:
-        session = _get_http_session()
-        response = _get_same_origin(
-            session.get, url, headers, force_refresh=force_refresh
-        )
-        from_cache = getattr(response, "from_cache", False)
-        if (
-            from_cache
-            and newer_than is not None
-            and cast(requests_cache.CachedResponse, response).created_at < newer_than
-        ):
-            logger.info(f"Cached before the OECD loaded new data, so refetched: {url}")
-            response = _get_same_origin(session.get, url, headers, force_refresh=True)
-            from_cache = getattr(response, "from_cache", False)
-        if from_cache:
-            logger.info(f"Loading data from HTTP cache: {url}")
-        else:
-            logger.info(f"Fetching data from API: {url}")
-    else:
-        response = _get_same_origin(requests.get, url, headers)
-        from_cache = False
-        logger.info(f"Fetching data from API (cache disabled): {url}")
-
+    response, from_cache = _get_response(
+        url, headers, force_refresh=force_refresh, newer_than=newer_than
+    )
     return cast(int, response.status_code), response.text, from_cache
 
 
 def get_response_content(url: str, headers: dict) -> tuple[int, bytes, bool]:
     """GET request returning status code, raw content, and cache hit status.
 
-    This call is subject to the global rate limiter and HTTP caching.
+    The answer comes from the HTTP cache when it holds one. Each request sent
+    takes a slot of the global rate limiter.
 
     Args:
         url: The URL to fetch.
@@ -284,19 +371,5 @@ def get_response_content(url: str, headers: dict) -> tuple[int, bytes, bool]:
     Returns:
         tuple[int, bytes, bool]: Status code, content bytes, and whether from cache.
     """
-    API_RATE_LIMITER.wait()
-
-    if _CACHE_ENABLED:
-        session = _get_http_session()
-        response = _get_same_origin(session.get, url, headers)
-        from_cache = getattr(response, "from_cache", False)
-        if from_cache:
-            logger.info(f"Loading data from HTTP cache: {url}")
-        else:
-            logger.info(f"Fetching data from API: {url}")
-    else:
-        response = _get_same_origin(requests.get, url, headers)
-        from_cache = False
-        logger.info(f"Fetching data from API (cache disabled): {url}")
-
+    response, from_cache = _get_response(url, headers)
     return cast(int, response.status_code), response.content, from_cache

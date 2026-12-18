@@ -20,13 +20,12 @@ import typing
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 import requests
 
-from oda_reader._cache.manager import ISO_FORMAT
+from oda_reader._cache.manager import ISO_FORMAT, http_date
 from oda_reader._http_primitives import DEFAULT_HEADERS, _get_bulk_stream_session
 
 logger = logging.getLogger(__name__)
@@ -471,26 +470,13 @@ def mirror_may_replace(
         return True
     if record.get("source") == "registered":
         return False
-    cached = _http_date(record.get("last_modified"))
-    mirrored = _http_date(m.last_modified)
+    cached = http_date(record.get("last_modified"))
+    mirrored = http_date(m.last_modified)
     if cached is not None and mirrored is not None:
         return cached < mirrored
     if cached is None:
         cached = datetime.strptime(record["downloaded_at"], ISO_FORMAT)
     return cached < m.checked_at
-
-
-def _http_date(header: str | None) -> datetime | None:
-    """The UTC time of a Last-Modified *header*, or None if missing or unreadable."""
-    if not header:
-        return None
-    try:
-        value = parsedate_to_datetime(header)
-    except (TypeError, ValueError):
-        return None
-    # RFC 5322 reads a `-0000` zone as unknown and returns a naive time.
-    # HTTP dates are GMT.
-    return value.replace(tzinfo=UTC) if value.tzinfo is None else value
 
 
 def holds_mirror_copy(record: dict, m: MirrorFile) -> bool:

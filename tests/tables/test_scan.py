@@ -1,4 +1,7 @@
-"""Tests for `scan`, `lease`, `release`, `label_release` and `cache_info` on recorded bulk zip fixtures."""
+"""Tests for `scan`, `lease`, `release`, `label_release` and `cache_info`.
+
+The bulk files are recorded zip fixtures.
+"""
 
 import dataclasses
 import hashlib
@@ -211,7 +214,7 @@ class FakeHost:
         self.tokens = {dataset: f"etag-{dataset}-1" for dataset in _URLS}
         # The token a download delivers, when it differs from the probe's.
         self.delivered: dict[str, str | None] = {}
-        # The Last-Modified header a download's response carries.
+        # The Last-Modified header a probe's or a download's response carries.
         self.last_modified: str | None = None
         # The release id each annotation label carries; DAC labels carry none.
         self.label_releases = {"crs": "v20260803", "multisystem": "v20261006-1"}
@@ -248,7 +251,10 @@ class FakeHost:
         if dataset in self.challenged:
             return BulkProbe(None, refused=True)
         token = self.tokens[dataset]
-        return BulkProbe(None if token is None else (token, "etag"))
+        return BulkProbe(
+            None if token is None else (token, "etag"),
+            last_modified=self.last_modified,
+        )
 
     def _download(self, url, headers, path, validate=None, verify=None, **_kwargs):
         if url in self.mirror_objects:
@@ -868,6 +874,25 @@ class TestScan:
 
 @pytest.mark.unit
 class TestRelease:
+    def test_older_file_from_the_host_is_not_a_new_release(self, host):
+        """An edge cache answers with the file OECD replaced."""
+        host.tokens["crs"] = "etag-crs-2"
+        host.last_modified = "Fri, 18 Dec 2026 17:44:00 GMT"
+        host.label_releases["crs"] = "v20261218"
+        scan("crs")
+        host.tokens["crs"] = "etag-crs-1"
+        host.last_modified = "Thu, 08 Oct 2026 09:15:00 GMT"
+        host.label_releases["crs"] = "v20261006"
+
+        assert release("crs") == "etag-crs-2"
+        # As scan(refresh=True) would download the file the host offers.
+        assert release("crs", refresh=True) == "etag-crs-1"
+        table = scan("crs")
+
+        assert (table.release, table.label_release) == ("etag-crs-2", "v20261218")
+        assert table.published == date(2026, 12, 18)
+        host.download.assert_called_once()
+
     def test_online_crs_is_the_host_token(self, host):
         assert release("crs") == "etag-crs-1"
         host.download.assert_not_called()

@@ -1,5 +1,33 @@
 # Changelog for oda_reader
 
+## 1.18.1 (2026-12-18)
+
+- **API queries for CRS, CPA and Multisystem find a new release within a day of the OECD loading it.** The
+  OECD's servers keep answers about these datasets for up to 30 days, and `oda_reader` read the
+  version with data from such an answer. On 18 December 2026 `download_crs()` and
+  `download_multisystem()` still read version 1.7, which ends in 2024, after the OECD had loaded
+  1.8 with data for 2025, and `clear_version_cache()` made no difference. A lookup of the latest
+  version now also asks for the versions that could follow the one named, which those servers do
+  not hold an old answer for. This adds at least three small requests per dataflow a day. When one
+  of them fails, the newest version found is used, a warning is logged and the OECD is asked again
+  after five minutes. DAC1, DAC2a and DAC2b are looked up as before, and so are the bulk files.
+
+- **A cached bulk file is no longer replaced by an older one.** The OECD's file server can answer
+  with a file it has since replaced. When the mirror had already delivered the new file, the next
+  call downloaded the old one over it. The copy with the later `Last-Modified` date now stays for 30
+  days after its download, and `release()` returns its token. After that the file the OECD offers
+  is taken, so a file it withdraws does not stay for good. `refresh=True` still takes whatever the
+  OECD serves.
+
+- **Answers read from the HTTP cache no longer count towards the limit of 20 requests a minute.** A
+  script that read several datasets from the cache could sleep for most of a minute.
+
+- **Corrects what 1.18.0 said about data the OECD replaces under the same version.** For DAC1,
+  DAC2a and DAC2b a replacement is read within about a day. For CRS, CPA and Multisystem the
+  OECD's servers can return the old data, and the old date it was loaded, for up to 30 days, and
+  an answer read in that time is kept for up to seven days more. `clear_cache()` gets the new data
+  only once those 30 days have passed. A new version is found within a day.
+
 ## 1.18.0 (2026-12-18)
 
 - **Adds `download_cpa_file(year)`, which downloads the OECD's Country Programmable Aid file for

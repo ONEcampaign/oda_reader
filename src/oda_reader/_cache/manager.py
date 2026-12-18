@@ -14,6 +14,7 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import KW_ONLY, dataclass
 from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -32,6 +33,11 @@ logger = logging.getLogger(__name__)
 ISO_FORMAT = "%Y-%m-%dT%H:%M:%S%z"
 _TMP_MAX_AGE_SECONDS = 86_400  # 24 hours
 _SNAPSHOT_PREFIX = ".snapshot-"
+# How long after its download a cached copy stands against an older file from
+# its host (`offers_older_file`). An edge cache in front of OECD's hosts may
+# keep an answer for 30 days. An older file still offered after that is one
+# the host put back.
+_OLDER_FILE_DAYS = 30
 
 # Where a cached payload came from: its own host, the bulk-file mirror, or
 # a local file put in with `CacheManager.register`.
@@ -44,23 +50,26 @@ class Kept:
 
     The fetcher writes that payload's bytes to its path, and
     ``ensure_record`` stores *record* with its version, source, content
-    hash, TTL, release and payload id, restarting its download time.
+    hash, TTL, release and payload id, restarting its download time unless
+    *restart_age* is False.
 
     Attributes:
         record: The manifest record of the cached payload, read under the
             cache lock, with any field the fetcher learned about its bytes.
+        restart_age: Whether the payload counts as downloaded now.
     """
 
     record: Mapping[str, Any]
+    restart_age: bool = True
 
 
 @dataclass(frozen=True, slots=True)
 class Delivery:
     """What a `CacheEntry` fetcher delivered.
 
-    ``version`` and ``version_kind`` are the ``(token, kind)`` pair a fetcher
-    may return instead. ``source``, ``content_hash`` and ``release`` are
-    keyword-only, so a positional third argument can only be
+    ``version`` and ``version_kind`` hold the ``(token, kind)`` pair that a
+    fetcher may also return on its own. ``source``, ``content_hash`` and
+    ``release`` are keyword-only, so a positional third argument can only be
     ``last_modified``.
 
     Attributes:
@@ -106,8 +115,8 @@ class CacheEntry:
             describes.
         ttl_days: Time-to-live in days (default: 90)
         version: Optional version token read before the download, such as a
-            revalidation probe's. It decides whether a cached copy is stale;
-            the record stores the validator the fetcher delivered.
+            revalidation probe's. It decides whether a cached copy is stale.
+            The record stores the validator the fetcher delivered.
         version_kind: Optional name of the validator ``version`` holds, such
             as ``"etag"`` or ``"last_modified"``
         version_source: Where ``version`` came from: ``"host"`` for the file
@@ -115,6 +124,9 @@ class CacheEntry:
             token standing in after the host refused its version request. A
             fetch that delivers another version logs a warning only for
             ``"host"``, since only the host announced its version.
+        last_modified: Optional raw ``Last-Modified`` header the host sent
+            with ``version``, set against the cached copy's date by
+            `offers_older_file`.
         url: Optional source URL, recorded in the manifest
         flow_url: Optional dataflow URL the bulk reader resolved ``url``
             from, recorded so ``find_entry`` can match it offline
@@ -134,6 +146,7 @@ class CacheEntry:
     version: str | None = None
     version_kind: str | None = None
     version_source: Literal["host", "mirror"] = "host"
+    last_modified: str | None = None
     url: str | None = None
     flow_url: str | None = None
     label: str | None = None
@@ -219,11 +232,11 @@ class CacheManager:
         The record describes the payload at the returned path, so a cache hit
         reports the version stored with that payload, not ``entry.version``,
         and a fetch records the version, source and release the fetcher
-        returned for the bytes it wrote. A fetcher that returns `Kept` stores the record
-        it returns, with a new download time. A fetch that delivers a
-        version other than ``entry.version`` logs a warning when the host
-        announced that version (``entry.version_source``).
-        A hit fills in any of ``url``, ``flow_url`` and ``label`` the record
+        returned for the bytes it wrote. A fetcher that returns `Kept` stores the
+        record it returns, with a new download time unless it says otherwise. A
+        fetch that delivers a version other than ``entry.version`` logs a warning
+        when the host announced that version (``entry.version_source``). A hit
+        fills in any of ``url``, ``flow_url`` and ``label`` the record
         lacks from ``entry``, so a record written before those were recorded
         becomes findable by ``find_entry``.
 
@@ -266,8 +279,9 @@ class CacheManager:
                     **fetched.record,
                     "filename": entry.filename,
                     "payload_id": _payload_id(fetched.record),
-                    "downloaded_at": now,
                 }
+                if fetched.restart_age:
+                    record["downloaded_at"] = now
                 manifest[entry.key] = record
                 self._save_manifest(manifest)
                 return path, record
@@ -479,7 +493,13 @@ class CacheManager:
         ]
         if not matches:
             return None
-        entry_key, record = max(matches, key=lambda m: _recency(m[1]))
+        # A single match needs no ranking, so an unreadable download date on it
+        # does no harm.
+        entry_key, record = (
+            matches[0]
+            if len(matches) == 1
+            else max(matches, key=lambda m: _recency(m[1]))
+        )
         return entry_key, self.base_dir / record["filename"], record
 
     def set_content_hash(
@@ -779,10 +799,18 @@ class CacheManager:
     def _is_stale(self, record: dict, entry: CacheEntry) -> bool:
         """Check if cached entry is stale.
 
-        An entry is stale if:
+        An entry is kept while the host announces an older file
+        (`offers_older_file`). Any other entry is stale if:
         1. Version changed (explicit cache bust)
         2. Age exceeds TTL, unless the entry was registered
         """
+        if offers_older_file(record, entry.version, entry.last_modified):
+            logger.info(
+                f"{entry.key}: the host announces {entry.version!r}, an older "
+                "file than the cached copy; keeping the cached copy."
+            )
+            return False
+
         if entry.version is not None and entry.version != record.get("version"):
             return True
 
@@ -930,6 +958,52 @@ def _held_open(error: OSError) -> bool:
     return isinstance(error, PermissionError) and getattr(error, "winerror", None) == 32
 
 
+def http_date(header: str | None) -> datetime | None:
+    """The UTC time of a Last-Modified *header*, or None if missing or unreadable."""
+    if not header:
+        return None
+    try:
+        value = parsedate_to_datetime(header)
+    except (TypeError, ValueError):
+        return None
+    # RFC 5322 reads a `-0000` zone as unknown and returns a naive time.
+    # HTTP dates are GMT.
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value
+
+
+def offers_older_file(
+    record: Mapping[str, Any], version: str | None, last_modified: str | None
+) -> bool:
+    """Whether the file a host offers is one the cached *record*'s copy replaced.
+
+    An edge cache in front of a host can answer with a file the host has
+    since replaced, after a newer copy was cached. The offered file is older
+    when its Last-Modified date is earlier than the record's, or when its
+    *version* is the record's ``discarded_version``, the token of a download
+    already found older.
+
+    Always False once the cached copy was downloaded more than
+    `_OLDER_FILE_DAYS` ago, so a file the host withdrew and replaced with an
+    earlier one gives way. A missing or unreadable date does not count.
+
+    Args:
+        record: The cache record of the file's URL.
+        version: The token of the file offered, or None.
+        last_modified: The raw Last-Modified header of the file offered, or
+            None.
+    """
+    try:
+        downloaded = datetime.strptime(record["downloaded_at"], ISO_FORMAT)
+    except (KeyError, TypeError, ValueError):
+        return False
+    if _past_ttl(downloaded, _OLDER_FILE_DAYS):
+        return False
+    if version is not None and version == record.get("discarded_version"):
+        return True
+    offered, cached = http_date(last_modified), http_date(record.get("last_modified"))
+    return offered is not None and cached is not None and offered < cached
+
+
 def _past_ttl(downloaded: datetime, ttl_days: int) -> bool:
     """Whether a download made at *downloaded* is older than *ttl_days*."""
     return datetime.now(UTC) - downloaded > timedelta(days=ttl_days)
@@ -951,9 +1025,9 @@ def _mtime_ns(path: Path) -> int:
 def _delivery_fields(delivered: Delivery | tuple[str, str] | None) -> dict[str, Any]:
     """The manifest fields for what a fetcher returned.
 
-    A fetcher may return a plain ``(token, kind)`` validator, the shape
-    fetchers returned before `Delivery`, or ``None`` for a download that
-    carried no validator. Both describe a download from the file's own host.
+    A fetcher may return a plain ``(token, kind)`` validator, or ``None`` for a
+    download that carried no validator. Both describe a download from the
+    file's own host.
     ``content_hash`` appears only when the fetcher knew it.
     """
     if not isinstance(delivered, Delivery):
