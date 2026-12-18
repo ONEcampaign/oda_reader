@@ -343,6 +343,19 @@ class TestDataVersion:
         assert version_discovery._data_version(DAC1, force_refresh=False) == "1.10"
 
     @pytest.mark.parametrize(
+        "unusable", [(404, "No Results Found"), (200, "<not json>")]
+    )
+    def test_unusable_cached_constraint_is_read_again(self, http, unusable):
+        http.side_effect = [
+            (*unusable, True),
+            (200, _constraint("1.5"), False),
+            (200, _fixture("structure_dac1_1.5.xml"), False),
+        ]
+
+        assert resolve_dataflow(DAC1).version == "1.5"
+        assert _force_refresh_flags(http) == [False, True, False]
+
+    @pytest.mark.parametrize(
         "answer",
         [
             (404, "No Results Found", False),
