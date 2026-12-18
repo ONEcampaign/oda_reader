@@ -174,7 +174,7 @@ _LATEST_STRUCTURE_URL = re.compile(
 _STAMP_ID = re.compile(r"\+T\d{10}(?P<to_the_second>\d{4})?(?=/latest)")
 
 # An address stamped with the hour is used for an hour, so an older answer means
-# the stamp no longer gets past the edge cache.
+# the edge cache ignores the stamp.
 _MAX_EDGE_AGE_SECONDS = 7200
 
 # The same for an address stamped with the second, which is used once.
