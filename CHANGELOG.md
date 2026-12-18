@@ -1,6 +1,6 @@
 # Changelog for oda_reader
 
-## Unreleased
+## 1.18.0 (2026-12-18)
 
 - **Adds `download_cpa_file(year)`, which downloads the OECD's Country Programmable Aid file for
   one year, from 2010 on.** The API that `download_cpa()` reads holds 2022 to 2024. The OECD publishes
