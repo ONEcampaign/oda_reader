@@ -499,14 +499,14 @@ def _current_lines(capsys) -> list[dict]:
 
 
 def _record(
-    release, *, first_seen=_T0, confirmed_at=_T0, downloaded=None, last_answer=None
+    release, *, first_seen=_T0, confirmed_at=_T0, downloaded=None, refused_since=None
 ) -> refresher._ReleaseRecord:
     return refresher._ReleaseRecord(
         release=release,
         first_seen=first_seen,
         confirmed_at=confirmed_at,
         downloaded=downloaded,
-        last_answer=last_answer,
+        refused_since=refused_since,
     )
 
 
@@ -1199,7 +1199,11 @@ def test_new_release_the_file_server_refuses_fails_naming_the_release(
     # refused too; None means this run reads it first.
     first_seen = _RUN_AT if waited is None else _RUN_AT - waited
     waiting = _record(
-        _CURRENT, first_seen=first_seen, confirmed_at=None, downloaded=_PREVIOUS
+        _CURRENT,
+        first_seen=first_seen,
+        confirmed_at=None,
+        downloaded=_PREVIOUS,
+        refused_since=first_seen,
     )
     if waited is not None:
         s3.write_manifest(s3.manifest().files, {url: waiting})
@@ -1244,14 +1248,26 @@ def test_new_release_the_file_server_refuses_fails_naming_the_release(
     assert _stage("crs") == ([], ["crs"], [])
     assert _ingest(s3, gcloud.staging, "crs") == []
 
-    assert s3.records()[url] == dataclasses.replace(waiting, last_answer=at)
+    assert s3.records()[url] == dataclasses.replace(waiting, refused_since=None)
 
 
 @pytest.mark.parametrize(
-    "answer", ["run", "early download", "confirmation", "early file", "run after stage"]
+    ("hours", "lines"),
+    [
+        # What each hourly run from 20:00 meets, and the lines it prints.
+        (["old file", "refused", "refused"], [0, 0, 1]),
+        (["old file", "refused", "old file", "refused"], [0, 0, 0, 0]),
+        (["old file", "refused", "early file", "refused"], [0, 0, 0, 0]),
+        (["old file", "refused", "confirmation", "refused"], [0, 0, 0, 0]),
+        (["old file", "refused", "staged file", "refused"], [0, 0, 0, 0]),
+        (["refused", "refused"], [0, 1]),
+        (["old file", "download refused", "download refused"], [0, 0, 1]),
+        (["refused", "download refused", "refused"], [0, 1, 1]),
+    ],
+    ids=lambda value: ", ".join(value) if isinstance(value[0], str) else "",
 )
-def test_manual_refresh_is_asked_once_the_file_server_has_not_answered(
-    oecd, gcloud, monkeypatch, capsys, answer
+def test_second_refused_run_in_a_row_asks_for_a_manual_refresh(
+    oecd, gcloud, monkeypatch, capsys, hours, lines
 ):
     monkeypatch.setenv(MIRROR_ENV_VAR, "https://bulk.example.org/oecd/")
     monkeypatch.setenv("R2_BUCKET", _BUCKET)
@@ -1262,38 +1278,61 @@ def test_manual_refresh_is_asked_once_the_file_server_has_not_answered(
     _serve_manifest(monkeypatch, s3)
     dac1 = oecd.files["dac1"]
     dac1.last_modified = _OCT
+    start = datetime(2026, 11, 2, 20, tzinfo=UTC)
+    refused_since = None
+    printed = []
 
-    def at(hour, minute):
-        now = datetime(2026, 11, 2, hour, minute, tzinfo=UTC)
-        monkeypatch.setattr(refresher, "_now", lambda: now)
-        return now
+    for hour, meets in enumerate(hours):
+        now = start + timedelta(hours=hour)
+        monkeypatch.setattr(refresher, "_now", lambda now=now: now)
+        dac1.probe_refused = meets == "refused"
+        dac1.challenge = meets == "download refused"
+        new = meets in ("early file", "staged file", "download refused")
+        token = '"dac1-2"' if new else s3.manifest().files[url].token
+        dac1.probe, dac1.body = token, _zip(token.encode())
+        if meets in ("confirmation", "staged file"):
+            assert _stage("dac1") == ([], ["dac1"], [])
+            assert _ingest(s3, gcloud.staging, "dac1") == []
+        else:
+            failed = "refused" in meets
+            assert refresher.main(["--dataset", "dac1"]) == int(failed)
+        refused_since = (refused_since or now) if "refused" in meets else None
+        record = s3.records()[url]
+        assert (record.first_seen, record.refused_since) == (start, refused_since)
+        printed.append(len(_lines(capsys)))
 
-    # The release is hours old when OECD's file server last answers, at 20:02.
-    first_seen = at(17, 2)
-    assert refresher.main(["--dataset", "dac1"]) == 0
-    if answer == "run after stage":
-        at(19, 50)
-        assert _stage("dac1") == ([], ["dac1"], [])
-    answered = at(20, 2)
-    if answer in ("early download", "early file"):
-        dac1.probe, dac1.body = '"dac1-2"', _zip(b"dac1 v2")
-    if answer in ("confirmation", "early file"):
-        assert _stage("dac1") == ([], ["dac1"], [])
-    else:
-        assert refresher.main(["--dataset", "dac1"]) == 0
-    if gcloud.staging.objects:
-        at(20, 10)
-        assert _ingest(s3, gcloud.staging, "dac1") == []
+    assert printed == lines
 
+
+@pytest.mark.parametrize("probed_for", ["no Last-Modified", "object lost"])
+def test_refusal_of_a_confirmed_release_counts_and_keeps_the_confirmation(
+    oecd, monkeypatch, capsys, probed_for
+):
+    monkeypatch.setenv(MIRROR_ENV_VAR, "https://bulk.example.org/oecd/")
+    monkeypatch.setenv("R2_BUCKET", _BUCKET)
+    s3 = FakeS3()
+    monkeypatch.setattr(refresher, "_client_from_env", lambda: s3)
+    last_modified = None if probed_for == "no Last-Modified" else _OCT
+    url, old = _seed_confirmed(s3, oecd, "dac1", _CURRENT, last_modified=last_modified)
+    if probed_for == "object lost":
+        del s3.objects[old.object]
     record = s3.records()[url]
-    assert (record.first_seen, record.last_answer) == (first_seen, answered)
+    dac1 = oecd.files["dac1"]
 
-    dac1.probe_refused = True
-    for minute, lines in ((32, 0), (51, 0), (55, 1)):
-        at(20, minute)
-        assert refresher.main(["--dataset", "dac1"]) == 1
-        assert s3.records()[url] == record
-        assert len(_lines(capsys)) == lines
+    for hour, refused in enumerate((True, True, False)):
+        now = _RUN_AT + timedelta(hours=hour)
+        monkeypatch.setattr(refresher, "_now", lambda now=now: now)
+        dac1.probe_refused = refused
+        assert refresher.main(["--dataset", "dac1"]) == int(refused)
+        events = [line["event"] for line in _lines(capsys)]
+        after = s3.records()[url]
+        assert after.confirms(_CURRENT)
+        if refused:
+            assert after == dataclasses.replace(record, refused_since=_RUN_AT)
+            assert events == ([refresher.MANUAL_REFRESH_EVENT] if hour else [])
+        else:
+            assert after.refused_since is None
+            assert events == [refresher.CURRENT_EVENT]
 
 
 def test_unchanged_file_dated_before_the_release_is_probed_on_every_run(
@@ -1316,7 +1355,7 @@ def test_unchanged_file_dated_before_the_release_is_probed_on_every_run(
 
         assert oecd.webfs_requests() == [url] * run
         assert s3.manifest().files[url] == old
-        assert s3.records() == {url: dataclasses.replace(waiting, last_answer=at)}
+        assert s3.records() == {url: waiting}
         assert "Not current yet" in caplog.text
     assert oecd.downloads == []
     assert _current_lines(capsys) == []
@@ -1365,7 +1404,6 @@ def test_new_file_is_published_and_confirmed_if_its_date_fits_the_release(
         first_seen=_RUN_AT,
         confirmed_at=_RUN_AT if confirmed else None,
         downloaded=_FRESH,
-        last_answer=None if confirmed else _RUN_AT,
     )
     assert len(_current_lines(capsys)) == int(confirmed)
     assert ("Not current yet" in caplog.text) == (not confirmed)
@@ -1604,7 +1642,6 @@ def test_entry_without_a_release_record_asks_the_file_server_and_records_it(
             release,
             first_seen=datetime.fromisoformat(release.valid_from),
             confirmed_at=_RUN_AT if confirmed else None,
-            last_answer=None if confirmed else _RUN_AT,
         )
     }
     assert s3.manifest().files[url].checked_at == (
@@ -1625,10 +1662,10 @@ def test_manifest_with_release_records_parses_with_the_shipped_reader(oecd):
     manifest = parse_manifest(text)
     assert parse_manifest(dump_manifest(manifest)) == manifest
 
-    # A record written without last_answer still parses.
+    # A record written without refused_since still parses.
     data = json.loads(text)
     for entry in data["files"].values():
-        del entry["release"]["last_answer"]
+        del entry["release"]["refused_since"]
     _manifest, records = refresher._parse_manifest_with_records(
         json.dumps(data).encode()
     )
@@ -2005,7 +2042,6 @@ def test_staged_confirmation_confirms_the_unchanged_file(
             release,
             first_seen=datetime.fromisoformat(release.valid_from),
             confirmed_at=staged_at if confirmed else None,
-            last_answer=None if confirmed else staged_at,
         )
     }
     assert s3.manifest().files[url].checked_at == (
@@ -2043,15 +2079,13 @@ def test_manual_refreshes_alone_wait_for_a_file_dated_for_the_release(
         at = first_stage + timedelta(days=days)
         assert refresh(at, '"dac1-1"', _OCT) == ([], ["dac1"], [])
         assert s3.manifest().files[url] == old
-        assert s3.records()[url] == dataclasses.replace(waiting, last_answer=at)
+        assert s3.records()[url] == waiting
 
     # A new file dated before the release is published and still waits.
     at = first_stage + timedelta(days=21)
     assert refresh(at, '"dac1-2"', _OCT) == ([], ["dac1"], [])
     assert s3.manifest().files[url].token == '"dac1-2"'
-    assert s3.records()[url] == dataclasses.replace(
-        waiting, downloaded=_FRESH, last_answer=at
-    )
+    assert s3.records()[url] == dataclasses.replace(waiting, downloaded=_FRESH)
 
     at = first_stage + timedelta(days=22)
     modified = format_datetime(_FRESH_FROM - timedelta(hours=6), usegmt=True)

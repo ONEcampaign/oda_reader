@@ -55,10 +55,10 @@ The manifest records the release on each entry in two fields that
 latest release the refresher read for the entry: ``version``, ``valid_from``
 and ``obs_count`` from the constraint, ``first_seen``, ``confirmed_at``, the
 time the mirror confirmed its copy for that release, or null while it has not,
-and ``last_answer``, the time OECD's file server was last seen serving the
-entry's file while the release was unconfirmed, or null. ``downloaded_release``
-holds the release current when the entry's file was downloaded, or null when
-the file predates the release record.
+and ``refused_since``, the time of the first run OECD's file server refused
+since it last answered for that release, or null while it answers.
+``downloaded_release`` holds the release current when the entry's file was
+downloaded, or null when the file predates the release record.
 
 ``--prune`` runs a prune in place of a refresh. It deletes each dataset's
 objects that the live manifest does not name and that were written more than
@@ -77,13 +77,12 @@ publishing.
 
 A dataset that fails keeps its entry unchanged, ``checked_at`` included: the
 SDMX API refused the release read, OECD's file server refused the probe or
-the download, or anything else went wrong. When OECD's file server refused a
-release the entry's record does not name, the record takes that release,
-unconfirmed, with ``first_seen`` set, so later runs know how long the release
-has waited. The script refreshes the other datasets, writes the
-manifest, and exits 1. A run that publishes the manifest with every dataset
-current prints one JSON line to standard output whose ``event`` is
-``oda_mirror_current``. The Cloud Run alert
+the download, or anything else went wrong. When OECD's file server refused the
+dataset, the entry's record keeps the time of the first refusal in
+``refused_since``, and takes the release, unconfirmed, if it named another. The
+script refreshes the other datasets, writes the manifest, and exits 1. A run
+that publishes the manifest with every dataset current prints one JSON line to
+standard output whose ``event`` is ``oda_mirror_current``. The Cloud Run alert
 ``oda-mirror-refresh mirror not confirmed current`` counts these lines.
 
 OECD's file server often refuses one request from Cloud Run and serves the
@@ -91,8 +90,8 @@ same request seconds later. A refresh retries a refused probe or download up
 to `REFUSAL_RETRIES` more times, about `REFUSAL_RETRY_DELAY` apart, within a
 run-wide budget of `REFUSAL_RETRY_BUDGET`. A dataset refused on every attempt
 fails, and later runs try again. Once `MANUAL_REFRESH_AFTER` has passed since
-the later of the release's ``first_seen`` and ``last_answer``, a refused run
-that publishes the manifest prints one JSON line whose ``event`` is
+``refused_since``, a refused run that publishes the manifest prints one JSON
+line whose ``event`` is
 ``oda_mirror_manual_refresh_needed`` and whose ``datasets`` names each such
 dataset with the release's version, as ``"crs 1.8, dac1 1.9"``. A refused
 dataset the mirror holds no file for counts at once. The alert
@@ -243,12 +242,11 @@ CURRENT_EVENT = "oda_mirror_current"
 # it a release the mirror has not confirmed. The alert policy in
 # mirror/cloudrun/policy-manual-refresh-needed.json matches on it.
 MANUAL_REFRESH_EVENT = "oda_mirror_manual_refresh_needed"
-# How long the refresher retries on its own, without an answer from OECD's file
-# server, before the line above asks for a manual refresh. It counts from the
-# later of the release's first reading and the last time the file server was
-# seen serving the entry's file. With hourly runs, a refused run about an hour
-# after that time prints the line; 50 minutes leaves room for runs that start
-# a few minutes early.
+# How long the refresher retries on its own before the line above asks for a
+# manual refresh, counted from the first run OECD's file server refused since it
+# last answered for the release. With hourly runs, the second refused run in a
+# row prints the line; 50 minutes leaves room for runs that start a few minutes
+# early.
 MANUAL_REFRESH_AFTER = timedelta(minutes=50)
 # Cloudflare in front of OECD's file server often challenges one request from
 # Cloud Run and serves the same request a few seconds later. A refresh retries
@@ -322,10 +320,10 @@ class FileServerRefusedError(RefreshError):
     Attributes:
         dataset: The `BULK_DATASETS` name.
         release: OECD's release the mirror lacks.
-        waited: The time since the later of the first reading of *release* and the last
-            time OECD's file server was seen serving the entry's file while *release*
-            was unconfirmed, or None when the mirror holds no file for the dataset and
-            so keeps no record of it.
+        waited: The time since the first run OECD's file server refused since
+            it last answered for *release*, so zero on that run, or None when
+            the mirror holds no file for the dataset and so keeps no record
+            of it.
     """
 
     def __init__(
@@ -507,16 +505,15 @@ class _ReleaseRecord:
             None while it has not.
         downloaded: The release current when the entry's file was downloaded,
             or None when the download predates the record.
-        last_answer: When OECD's file server was last seen serving the
-            entry's file while *release* was unconfirmed, or None when it
-            has not been, or *release* is confirmed.
+        refused_since: The time of the first run OECD's file server refused
+            since it last answered for *release*, or None while it answers.
     """
 
     release: _Release
     first_seen: datetime
     confirmed_at: datetime | None
     downloaded: _Release | None
-    last_answer: datetime | None = None
+    refused_since: datetime | None = None
 
     def confirms(self, release: _Release) -> bool:
         """Whether the mirror's copy is confirmed for *release*."""
@@ -533,10 +530,10 @@ class _ReleaseRecord:
                     if self.confirmed_at is None
                     else _format_timestamp(self.confirmed_at)
                 ),
-                "last_answer": (
+                "refused_since": (
                     None
-                    if self.last_answer is None
-                    else _format_timestamp(self.last_answer)
+                    if self.refused_since is None
+                    else _format_timestamp(self.refused_since)
                 ),
             },
             "downloaded_release": (
@@ -558,7 +555,7 @@ class _ReleaseRecord:
             if not isinstance(release, dict):
                 raise ValueError(f"expected an object, got {release!r}")
             confirmed_at = release["confirmed_at"]
-            last_answer = release.get("last_answer")
+            refused_since = release.get("refused_since")
             downloaded = raw.get("downloaded_release")
             return cls(
                 release=_Release.parse(release),
@@ -567,8 +564,8 @@ class _ReleaseRecord:
                     None if confirmed_at is None else _parse_timestamp(confirmed_at)
                 ),
                 downloaded=None if downloaded is None else _Release.parse(downloaded),
-                last_answer=(
-                    None if last_answer is None else _parse_timestamp(last_answer)
+                refused_since=(
+                    None if refused_since is None else _parse_timestamp(refused_since)
                 ),
             )
         except (KeyError, TypeError, ValueError) as e:
@@ -861,10 +858,11 @@ def _refresh(
                     refused[dataset] = e.release
                 else:
                     logger.warning(
-                        f"{dataset}: {e.waited.total_seconds() / 60:.0f} minutes "
-                        "without an answer from OECD's file server for release "
-                        f"{e.release.version}; it will retry on the next run "
-                        "before asking for a manual refresh."
+                        f"{dataset}: OECD's file server has refused release "
+                        f"{e.release.version} for "
+                        f"{e.waited.total_seconds() / 60:.0f} minutes; the "
+                        "refresher will retry on the next run before asking for "
+                        "a manual refresh."
                     )
             continue
         if release is not None:
@@ -1050,18 +1048,22 @@ def _refresh_dataset(
     record = records.get(url) if current is not None else None
 
     first_seen = _first_seen(release, record=record, entry=current, now=now)
-    waiting_since = _last_answer(release, record=record, at=first_seen)
 
     def refused(request: str) -> FileServerRefusedError:
-        _record_refused_release(
-            url, entry=current, records=records, release=release, first_seen=first_seen
+        refused_since = _record_refusal(
+            url,
+            entry=current,
+            records=records,
+            release=release,
+            first_seen=first_seen,
+            now=now,
         )
         return FileServerRefusedError(
             dataset=dataset,
             release=release,
             request=request,
             url=url,
-            waited=None if current is None else now - waiting_since,
+            waited=None if refused_since is None else now - refused_since,
         )
 
     # A probe is one request, which `_probe_bulk_file` does not retry, so
@@ -1168,31 +1170,43 @@ def _refresh_dataset(
     )
 
 
-def _record_refused_release(
+def _record_refusal(
     url: str,
     *,
     entry: MirrorFile | None,
     records: dict[str, _ReleaseRecord],
     release: _Release,
     first_seen: datetime,
-) -> None:
-    """Record *release*, unconfirmed, for *url*'s entry before a refusal fails it.
+    now: datetime,
+) -> datetime | None:
+    """Record for *url*'s entry that OECD's file server refused *release* at *now*.
 
-    Without this the record keeps naming the previous release, so every run
-    would count the release as first seen at that run, and
-    `MANUAL_REFRESH_AFTER` would never pass. A record that already names
-    *release* is kept whole, ``first_seen`` and ``last_answer`` included. The
-    entry itself is unchanged.
+    A record that names *release* keeps its other fields, ``confirmed_at``
+    included, and keeps ``refused_since`` unless it is None. A record of
+    another release, or none, is replaced by an unconfirmed one for
+    *release*. The entry itself is unchanged.
+
+    Returns:
+        The record's ``refused_since``, or None when the mirror holds no
+        entry to keep a record for.
     """
+    if entry is None:
+        return None
     previous = records.get(url)
-    if entry is None or (previous is not None and previous.release == release):
-        return
-    records[url] = _ReleaseRecord(
-        release=release,
-        first_seen=first_seen,
-        confirmed_at=None,
-        downloaded=previous.downloaded if previous is not None else None,
-    )
+    if previous is not None and previous.release == release:
+        record = dataclasses.replace(
+            previous, refused_since=previous.refused_since or now
+        )
+    else:
+        record = _ReleaseRecord(
+            release=release,
+            first_seen=first_seen,
+            confirmed_at=None,
+            downloaded=previous.downloaded if previous is not None else None,
+            refused_since=now,
+        )
+    records[url] = record
+    return record.refused_since
 
 
 def _stamp_if_confirmed(
@@ -1298,7 +1312,8 @@ def _replace_entry(
 
     The entry is confirmed for *release* at *now* if its date allows it
     (`_confirm_file`), or if it has the token of an entry already confirmed
-    for *release*. An unconfirmed entry gets no ``label_release``, since
+    for *release*. The record's ``refused_since`` becomes None. An
+    unconfirmed entry gets no ``label_release``, since
     OECD's annotation may name the release's file and not this one.
 
     Returns:
@@ -1328,11 +1343,6 @@ def _replace_entry(
         first_seen=first_seen,
         confirmed_at=now if confirmed else None,
         downloaded=release,
-        last_answer=(
-            None
-            if confirmed
-            else _last_answer(release, record=record, at=entry.checked_at)
-        ),
     )
     state = "confirmed" if confirmed else "not confirmed"
     logger.info(
@@ -1417,7 +1427,7 @@ def _unchanged_file(
     confirmed for *release* stays confirmed, with ``checked_at`` at *now*.
     Otherwise the file's date decides (`_confirm_file`): *last_modified*, the
     one OECD sent, else the entry's. An entry it does not confirm keeps its
-    ``checked_at``, and its record's ``last_answer`` takes *now*.
+    ``checked_at``. The record's ``refused_since`` becomes None.
 
     Returns:
         *release* when the entry is confirmed for it, else None.
@@ -1430,6 +1440,7 @@ def _unchanged_file(
             checked_at=now,
             last_modified=_backfilled_last_modified(dataset, entry, last_modified),
         )
+        records[url] = dataclasses.replace(previous, refused_since=None)
         logger.info(
             f"{dataset}: confirmed for OECD's release {release}, and OECD's file "
             f"server still serves {entry.token}; stamped checked_at."
@@ -1448,7 +1459,6 @@ def _unchanged_file(
             first_seen=first_seen,
             confirmed_at=None,
             downloaded=downloaded,
-            last_answer=_last_answer(release, record=previous, at=now),
         )
         return None
 
@@ -1489,15 +1499,6 @@ def _first_seen(
         except ValueError:
             return now
     return now
-
-
-def _last_answer(
-    release: _Release, *, record: _ReleaseRecord | None, at: datetime
-) -> datetime:
-    """The later of *at* and the ``last_answer`` *record* holds for *release*."""
-    if record is None or record.release != release or record.last_answer is None:
-        return at
-    return max(at, record.last_answer)
 
 
 def _address_past_edge(url: str, *, at: datetime) -> str:
