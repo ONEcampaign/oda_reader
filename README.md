@@ -632,6 +632,18 @@ cpa_data = download_cpa(start_year=2022, end_year=2022, filters={"donor": "USA"}
 The available filters for CPA are the same as for CRS and can be retrieved with
 `get_available_filters("cpa")`.
 
+The API holds recent years only (2022 to 2024 in December 2026). `download_cpa_file()` downloads
+the OECD's file for one year, from 2010 on. It takes the same arguments as `download_crs_file()`:
+
+```python
+from oda_reader import download_cpa_file
+
+cpa_data = download_cpa_file(year=2015)
+```
+
+The USD columns are in millions, as in `download_cpa()`. The OECD updates the API and the files
+separately, so use `download_cpa()` for the newest figures of the years it holds.
+
 ### Downloading Multisystem Data
 
 The `download_multisystem()` function allows you to download _Members total use of the

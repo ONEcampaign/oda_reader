@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Adds `download_cpa_file(year)`, which downloads the OECD's Country Programmable Aid file for
+  one year, from 2010 on.** The API that `download_cpa()` reads holds 2022 to 2024. The OECD publishes
+  the files in thousands of dollars, and the reader converts them to millions, the unit of the API
+  and the CRS files. Closes #39.
+
 - **Downloads read the newest dataflow version that has data.** The OECD publishes a new dataflow
   version before it loads the version's data, and until then a query for it answers 404. The
   OECD listed Multisystem 1.8 with no data while 1.7 held the dataset, so `download_multisystem()`

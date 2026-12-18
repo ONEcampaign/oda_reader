@@ -1,5 +1,8 @@
 """Unit tests for CPA dispatch wiring (offline, no network)."""
 
+from math import nan
+
+import pandas as pd
 import pytest
 
 import oda_reader.cpa as cpa_module
@@ -29,8 +32,6 @@ class TestCPADispatch:
 
     def test_cpa_dispatch_uses_crs_converter(self, mocker):
         """The 'cpa' dispatch in download() calls convert_crs_to_dotstat_codes."""
-        import pandas as pd
-
         raw = pd.DataFrame({"x": [1]})
 
         # Prevent any network call
@@ -77,3 +78,93 @@ class TestCPADispatch:
         )
 
         spy.assert_called_once()
+
+
+_CPA_PAGE = "".join(
+    f'<common:AnnotationText xml:lang="en">CRS CPA {year} (dotStat format)'
+    "-v20261006|https://webfs-dcd.oecd.org/files/dotStat/DSD_CRSCPA/"
+    f"CrsCPA {year} data.zip</common:AnnotationText>"
+    for year in (2022, 2023)
+)
+
+
+_REFUSED = dt.BulkProbe(None, refused=True)
+
+
+def _cpa_rows(*, usd_per_million: float) -> pd.DataFrame:
+    """Three activities of 2, 3 and 0 million dollars, the last with no tying status."""
+    millions = pd.Series([2.0, 3.0, 0.0])
+    return pd.DataFrame(
+        {
+            **dict.fromkeys(cpa_module._USD_COLUMNS, millions * usd_per_million),
+            "Amount_Tied_USD_million": [2.0, 1.0, nan],
+            "Amount_Untied_USD_million": [nan, 2.0, nan],
+            "Amount_Partially_Untied_USD_million": [nan, nan, nan],
+        }
+    )
+
+
+@pytest.fixture()
+def cpa_file(mocker):
+    """Serve a CPA file in thousands, and return the patched annotation and reader."""
+    mocker.patch.object(dt, "discover_latest_version", return_value="1.6")
+    annotations = mocker.patch.object(
+        dt, "_get_response_text", return_value=(200, _CPA_PAGE, False)
+    )
+    mocker.patch.object(dt, "_probe_bulk_file", return_value=_REFUSED)
+    reader = mocker.patch.object(
+        cpa_module,
+        "_bulk_download_parquet",
+        return_value=_cpa_rows(usd_per_million=1000),
+    )
+    return annotations, reader
+
+
+@pytest.mark.unit
+class TestDownloadCpaFile:
+    def test_reads_the_year_from_the_host_that_serves_the_data(self, cpa_file):
+        annotations, reader = cpa_file
+
+        cpa_module.download_cpa_file(2023, use_raw_cache=False)
+
+        assert annotations.call_args.args[0] == (
+            "https://sdmx.oecd.org/dcd-public/rest/dataflow/OECD.DCD.FSD"
+            "/DSD_CPA@DF_CRS_CPA/1.6"
+        )
+        assert reader.call_args.kwargs["url"].endswith("/CrsCPA%202023%20data.zip")
+        assert reader.call_args.kwargs["use_raw_cache"] is False
+        assert reader.call_args.kwargs["probe"].refused
+
+    def test_every_output_is_in_millions(self, cpa_file, mocker, tmp_path):
+        mocker.patch.object(cpa_module, "_CSV_ITERATOR_CHUNK_SIZE", 2)
+        expected = _cpa_rows(usd_per_million=1)
+
+        frame = cpa_module.download_cpa_file(2023)
+        chunks = list(cpa_module.download_cpa_file(2023, as_iterator=True))
+        saved = cpa_module.download_cpa_file(2023, save_to_path=tmp_path / "new")
+
+        assert saved is None
+        pd.testing.assert_frame_equal(frame, expected)
+        assert [len(chunk) for chunk in chunks] == [2, 1]
+        pd.testing.assert_frame_equal(pd.concat(chunks, ignore_index=True), expected)
+        pd.testing.assert_frame_equal(
+            pd.read_parquet(tmp_path / "new" / "crscpa_2023_data.parquet"),
+            expected,
+            check_dtype=False,
+        )
+
+    def test_a_file_already_in_millions_is_left_alone(self, cpa_file):
+        _, reader = cpa_file
+        reader.return_value = _cpa_rows(usd_per_million=1)
+
+        pd.testing.assert_frame_equal(
+            cpa_module.download_cpa_file(2023), _cpa_rows(usd_per_million=1)
+        )
+
+    @pytest.mark.parametrize("usd_per_million", [1_000_000, nan])
+    def test_an_unknown_unit_is_refused(self, cpa_file, usd_per_million):
+        _, reader = cpa_file
+        reader.return_value = _cpa_rows(usd_per_million=usd_per_million)
+
+        with pytest.raises(ValueError):
+            cpa_module.download_cpa_file(2023)

@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from oda_reader import aiddata, crs, dac1, dac2a, dac2b, multisystem
+from oda_reader import aiddata, cpa, crs, dac1, dac2a, dac2b, multisystem
 
 
 def _no_fetch(*args, **kwargs):
@@ -47,6 +47,7 @@ def test_file_as_parent_is_rejected_before_fetch(tmp_path, no_fetch):
 @pytest.mark.parametrize(
     ("module", "name", "args"),
     [
+        (cpa, "download_cpa_file", (2022,)),
         (crs, "download_crs_file", (2022,)),
         (crs, "bulk_download_crs", ()),
         (dac1, "bulk_download_dac1", ()),

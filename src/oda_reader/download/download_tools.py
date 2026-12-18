@@ -93,6 +93,11 @@ DAC1_FLOW_URL = BASE_DATAFLOW + "DSD_DAC1@DF_DAC1/"
 DAC2A_FLOW_URL = BASE_DATAFLOW + "DSD_DAC2@DF_DAC2A/"
 DAC2B_FLOW_URL = BASE_DATAFLOW + "DSD_DAC2@DF_DAC2B/"
 MULTI_FLOW_URL = BASE_DATAFLOW + "DSD_MULTI@DF_MULTI/"
+# The `public` host serves an older version of the CPA dataflow than `dcd-public`,
+# the host that serves its data.
+CPA_FLOW_URL = (
+    "https://sdmx.oecd.org/dcd-public/rest/dataflow/OECD.DCD.FSD/DSD_CPA@DF_CRS_CPA/"
+)
 
 # Names `register_bulk_file` accepts for `dataset`, each mapped to the
 # dataflow and EXT_RESOURCE label its bulk reader resolves. The labels match

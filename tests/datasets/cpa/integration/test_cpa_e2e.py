@@ -2,7 +2,7 @@
 
 import pytest
 
-from oda_reader import download_cpa, enable_http_cache
+from oda_reader import download_cpa, download_cpa_file, enable_http_cache
 
 
 @pytest.mark.integration
@@ -30,6 +30,23 @@ class TestCPAIntegration:
         # Raw API columns
         assert "TIME_PERIOD" in df.columns
         assert "OBS_VALUE" in df.columns
+
+    def test_cpa_file_matches_the_api(self):
+        """One donor's 2023 disbursements to one recipient agree, in millions."""
+        api = download_cpa(
+            start_year=2023,
+            end_year=2023,
+            filters={"donor": "IRL", "recipient": "MWI"},
+            pre_process=False,
+            dotstat_codes=False,
+        )
+        file = download_cpa_file(2023)
+
+        api_rows = api.query("FLOW_TYPE == 'D' and PRICE_BASE == 'V'")
+        file_rows = file.query("DEDonorCode == 'IRL' and DERecipientCode == 'MWI'")
+        assert file_rows["USD_Extended"].sum() == pytest.approx(
+            api_rows["OBS_VALUE"].sum(), rel=1e-3
+        )
 
     @pytest.mark.slow
     def test_cpa_processed_query(self):
