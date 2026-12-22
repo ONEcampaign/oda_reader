@@ -1127,6 +1127,16 @@ class TestReleaseInfo:
         )
         host.download.assert_not_called()
 
+    def test_the_label_can_change_before_the_file(self, host):
+        """OECD's label announces a release apart from the file it serves."""
+        host.last_modified = "Tue, 06 Oct 2026 08:00:00 GMT"
+        before = release_info("crs")
+        host.label_releases["crs"] = "v20261106"
+
+        assert release_info("crs") == dataclasses.replace(
+            before, label_release="v20261106"
+        )
+
     def test_describes_the_mirrors_copy_when_oecd_refuses(
         self, host, mirror_copy, caplog
     ):

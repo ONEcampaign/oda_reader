@@ -174,19 +174,22 @@ class BulkFileInfo:
 class ReleaseInfo:
     """The release of a bulk dataset published now, as `release_info` read it.
 
-    `release`, `label_release` and `last_modified` come from the one source named
-    in `source`, so an older mirror copy does not carry the date or label of
-    OECD's newer file. Either source can give an older file than one seen
-    before: compare `last_modified` before taking a new token for a newer file.
+    `release` and `last_modified` identify the file. Use them, and not
+    `label_release`, to tell whether it changed. Either source can give an older
+    file than one seen before, so compare `last_modified` before taking a new
+    token for a newer file.
 
     Attributes:
-        url: The file's URL in OECD's annotations, whichever source answered.
+        url: The file's address in OECD's annotations, whichever source
+            answered. OECD's edge caches can serve an older file at this
+            address than the one `release` names, so check the token of a copy
+            downloaded from it.
         release: The file's release token. See `release`.
-        label_release: The readable release id of the file, such as
-            ``"v20260803"``, or ``None`` when the source gives none. DAC1,
-            DAC2A and DAC2B have none. From OECD it is the id its annotation
-            label names now, which `label_release` returns. From the mirror
-            it is the id recorded with the copy.
+        label_release: A readable release id, such as ``"v20260803"``, or
+            ``None`` when the source gives none, as always for DAC1, DAC2A and
+            DAC2B. From OECD it is the release its annotation label announces,
+            which is read apart from the file and can name a newer or older
+            one. From the mirror it is the id recorded with the copy.
         last_modified: OECD's Last-Modified time for the file (UTC), or
             ``None`` when the source gives none that can be read.
         source: ``"oecd"`` when OECD's file host gave the token, or
