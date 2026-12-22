@@ -22,11 +22,13 @@ import oda_reader
 from oda_reader import (
     BulkFileInfo,
     BulkFileNotCachedError,
+    ReleaseInfo,
     cache_info,
     label_release,
     lease,
     register_bulk_file,
     release,
+    release_info,
     scan,
 )
 from oda_reader._cache.config import get_cache_dir
@@ -37,6 +39,7 @@ from oda_reader._cache.manager import (
     _payload_id,
     bulk_cache_manager,
 )
+from oda_reader._http_primitives import edge_stamp
 from oda_reader.download import download_tools
 from oda_reader.download.download_tools import BulkProbe, _parse_ext_resource_entries
 from oda_reader.download.mirror import (
@@ -1096,6 +1099,99 @@ class TestRelease:
         with pytest.raises(BulkFileNotCachedError):
             release("crs", offline=True)
         _assert_no_network(no_sockets)
+
+
+@pytest.mark.unit
+class TestReleaseInfo:
+    @pytest.mark.parametrize(
+        ("header", "last_modified"),
+        [
+            ("Mon, 05 Oct 2026 08:00:00 GMT", datetime(2026, 10, 5, 8, tzinfo=UTC)),
+            ("yesterday", None),
+            (None, None),
+        ],
+    )
+    @pytest.mark.parametrize("dataset", ["dac1", "crs"])
+    def test_describes_the_file_oecd_publishes(
+        self, host, dataset, header, last_modified
+    ):
+        host.last_modified = header
+
+        assert release_info(dataset) == ReleaseInfo(
+            url=_URLS[dataset],
+            release=f"etag-{dataset}-1",
+            label_release=host.label_releases.get(dataset),
+            last_modified=last_modified,
+            source="oecd",
+        )
+        host.download.assert_not_called()
+
+    def test_describes_the_mirrors_copy_when_oecd_refuses(
+        self, host, mirror_copy, caplog
+    ):
+        """The copy keeps its own release id, beside a newer one on the label."""
+        host.label_releases["dac1"] = "v20261106"
+        download_tools.fetch_manifest.return_value.files[_URLS["dac1"]] = (
+            dataclasses.replace(mirror_copy, label_release="v20261006")
+        )
+        host.challenged.add("dac1")
+
+        with caplog.at_level(logging.WARNING, logger="oda_reader.download.mirror"):
+            info = release_info("dac1")
+
+        assert info == ReleaseInfo(
+            url=_URLS["dac1"],
+            release=mirror_copy.token,
+            label_release="v20261006",
+            last_modified=datetime(2026, 10, 8, 9, 15, tzinfo=UTC),
+            source="mirror",
+        )
+        assert [r.name for r in caplog.records] == ["oda_reader.download.mirror"]
+        host.download.assert_not_called()
+
+    def test_ignores_a_newer_cached_copy(self, host, mirror_copy):
+        host.last_modified = "Fri, 09 Oct 2026 08:00:00 GMT"
+        scan("dac1")
+        host.challenged.add("dac1")
+
+        assert release("dac1") == "etag-dac1-1"
+        assert release_info("dac1").release == mirror_copy.token
+
+    def test_probe_failure_without_a_refusal_raises(self, host, mirror_copy):
+        host.tokens["dac1"] = None
+
+        with pytest.raises(ConnectionError):
+            release_info("dac1")
+        download_tools.fetch_manifest.assert_not_called()
+
+    @pytest.mark.parametrize("mirror", ["off", "unreadable", "no copy"])
+    def test_refusal_without_a_mirror_copy_raises(
+        self, host, mirror_copy, monkeypatch, mirror
+    ):
+        if mirror == "off":
+            monkeypatch.setenv(MIRROR_ENV_VAR, "off")
+        elif mirror == "unreadable":
+            download_tools.fetch_manifest.return_value = None
+        else:
+            download_tools.fetch_manifest.return_value.files.clear()
+        host.challenged.add("dac1")
+
+        with pytest.raises(ConnectionError):
+            release_info("dac1")
+
+    @pytest.mark.parametrize("refresh", [False, True])
+    def test_refresh_reads_past_the_caches(self, host, refresh):
+        release_info("crs", refresh=refresh)
+
+        assert host.resolve.call_args.kwargs["bypass_annotation_cache"] is refresh
+        # A stamp to the second is this call's own; one to the hour is shared.
+        stamp = host.probe.call_args.kwargs["stamp"]
+        assert len(stamp) == len(edge_stamp(to_the_second=refresh))
+
+    def test_unknown_dataset_raises(self, host):
+        with pytest.raises(ValueError):
+            release_info("crs-reduced")
+        host.resolve.assert_not_called()
 
 
 @pytest.mark.unit

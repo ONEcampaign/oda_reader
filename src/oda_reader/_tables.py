@@ -42,12 +42,14 @@ from oda_reader._cache.manager import (
     _payload_id,
     bulk_cache_manager,
     derived_files,
+    http_date,
     offers_older_file,
     stale_marker,
 )
 from oda_reader._http_primitives import edge_stamp
 from oda_reader.download.download_tools import (
     BULK_DATASETS,
+    BulkProbe,
     _atomic_write,
     _bulk_cache_key,
     _bulk_dataset_name,
@@ -59,6 +61,7 @@ from oda_reader.download.download_tools import (
     _resolve_bulk_file,
 )
 from oda_reader.download.mirror import (
+    MirrorFile,
     mirror_base_url,
     served_from_mirror,
     warn_if_mirror_lags,
@@ -164,6 +167,35 @@ class BulkFileInfo:
     path: Path
     published: date | None = None
     source: RecordSource = "download"
+
+
+@dataclass(frozen=True)
+class ReleaseInfo:
+    """The release of a bulk dataset published now, as `release_info` read it.
+
+    Every field comes from the one source named in `source`, so an older mirror
+    copy does not carry the date or label of OECD's newer file.
+
+    Attributes:
+        url: The OECD URL of the file, whichever source answered.
+        release: The file's release token. See `release`.
+        label_release: The readable release id of the file, such as
+            ``"v20260803"``, or ``None`` when the source gives none. DAC1,
+            DAC2A and DAC2B have none. From OECD it is the id its annotation
+            label names now, which `label_release` returns. From the mirror
+            it is the id recorded with the copy.
+        last_modified: OECD's Last-Modified time for the file (UTC), or
+            ``None`` when the source gives none that can be read.
+        source: ``"oecd"`` when OECD's file host gave the token, or
+            ``"mirror"`` when it refused the request and the token is that of
+            the bulk-file mirror's copy, which can be older than OECD's file.
+    """
+
+    url: str
+    release: str
+    label_release: str | None
+    last_modified: datetime | None
+    source: typing.Literal["oecd", "mirror"]
 
 
 class TableLease:
@@ -386,11 +418,7 @@ def release(
         found = manager.find_record(flow_url=flow_url, label=label)
         return _cached_release(manager, found, dataset=dataset, url=None)
 
-    base = mirror_base_url()
-    url, label_release_id = _resolve_bulk_file(
-        flow_url, label, bypass_annotation_cache=refresh
-    )
-    probe = _probe_bulk_file(url, stamp=edge_stamp(to_the_second=refresh))
+    url, label_release_id, probe, m = _look_up_release(dataset, refresh=refresh)
     # `scan` reads the record under the current URL's key, so a copy of a
     # URL OECD has since retired is not this dataset's cached copy here.
     key = _bulk_cache_key(url)
@@ -401,7 +429,6 @@ def release(
         ):
             return _cached_release(manager, found, dataset=dataset, url=url)
         return probe.token
-    m = _mirror_file(url, base=base) if probe.refused and base is not None else None
     if m is not None and _mirror_token_stands_in(manager, key, m):
         warn_if_mirror_lags(m, label_release_id, url=url)
         return m.token
@@ -411,6 +438,81 @@ def release(
     if m is not None and found is not None and served_from_mirror(found[2], m):
         warn_if_mirror_lags(m, label_release_id, url=url)
     return _cached_release(manager, found, dataset=dataset, url=url)
+
+
+def release_info(dataset: ScanDataset, *, refresh: bool = False) -> ReleaseInfo:
+    """Return the token, date, label and source of the release published now.
+
+    Reads what `release` reads online, with the same requests and the same
+    rule for the mirror: it stands in only when OECD's file host refuses the
+    request with a Cloudflare challenge, a 403 or a 429. The bulk file cache is
+    neither read nor written, so the answer does not depend on what was
+    downloaded before, and nothing is downloaded. A warning is logged when the mirror's
+    release id is older than the one in OECD's annotation label.
+
+    Args:
+        dataset: ``"dac1"``, ``"dac2a"``, ``"dac2b"``, ``"crs"`` or
+            ``"multisystem"``.
+        refresh: If True, bypass the cached dataflow annotations and the
+            OECD's own caches.
+
+    Returns:
+        ReleaseInfo: The release, and whether OECD or the mirror gave it.
+
+    Raises:
+        ValueError: If `dataset` is not one of the five names, or if
+            ``ODA_READER_BULK_MIRROR`` is not ``off`` or an https base URL.
+        RuntimeError: If OECD's annotations list no URL for the dataset.
+        ConnectionError: If OECD's file host gives no token, as when the
+            request times out, or if it refuses the request and the mirror is
+            off, cannot be read or holds no copy of the file.
+    """
+    _check_dataset(dataset)
+    url, label_release_id, probe, m = _look_up_release(dataset, refresh=refresh)
+    if probe.token is not None:
+        return ReleaseInfo(
+            url=url,
+            release=probe.token,
+            label_release=label_release_id,
+            last_modified=http_date(probe.last_modified),
+            source="oecd",
+        )
+    if m is None:
+        raise ConnectionError(
+            f"OECD's file host refused the request for the version of {url}, and "
+            "the bulk-file mirror gave no copy of it"
+            if probe.refused
+            else f"OECD's file host gave no version of {url}"
+        )
+    warn_if_mirror_lags(m, label_release_id, url=url)
+    return ReleaseInfo(
+        url=url,
+        release=m.token,
+        label_release=m.label_release,
+        last_modified=http_date(m.last_modified),
+        source="mirror",
+    )
+
+
+def _look_up_release(
+    dataset: str, *, refresh: bool
+) -> tuple[str, str | None, BulkProbe, MirrorFile | None]:
+    """The URL OECD publishes *dataset* at, its label's release id, and its version.
+
+    The version is the probe's token, or that of the mirror's manifest entry,
+    which is None unless OECD refused the probe and the mirror lists the file.
+
+    Raises:
+        ValueError: If the mirror setting is invalid, before any request.
+    """
+    base = mirror_base_url()
+    flow_url, label = BULK_DATASETS[dataset]
+    url, label_release_id = _resolve_bulk_file(
+        flow_url, label, bypass_annotation_cache=refresh
+    )
+    probe = _probe_bulk_file(url, stamp=edge_stamp(to_the_second=refresh))
+    m = _mirror_file(url, base=base) if probe.refused and base is not None else None
+    return url, label_release_id, probe, m
 
 
 def _cached_release(

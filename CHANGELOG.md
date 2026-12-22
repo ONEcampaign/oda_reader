@@ -1,5 +1,14 @@
 # Changelog for oda_reader
 
+## 1.18.3 (2026-12-22)
+
+- **Adds `release_info(dataset)`, which says where a bulk file's release token came from.** It returns
+  a `ReleaseInfo` with the file's OECD address, release token, readable release id and `Last-Modified`
+  time, and whether the OECD or the bulk-file mirror gave them. A program that watches for new
+  releases can use it to tell a newer file from an older mirror copy. It uses the mirror when
+  `release()` does, downloads nothing and does not read the bulk file cache. It raises `ConnectionError` when
+  neither source gives a token.
+
 ## 1.18.2 (2026-12-19)
 
 - **New bulk files and releases are found sooner.** The OECD's servers keep copies of their answers
