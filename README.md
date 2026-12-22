@@ -778,6 +778,7 @@ dac1 = oda_reader.scan("dac1")
 duckdb.sql(f"SELECT year, sum(value) FROM '{dac1.path}' WHERE donor_code = 4 GROUP BY year")
 
 oda_reader.release("dac1")  # the file host's token for the current release
+oda_reader.release_info("dac1")  # that token with its URL, date, release id and source
 oda_reader.cache_info()     # the cached bulk files, with release, size and staleness
 ```
 

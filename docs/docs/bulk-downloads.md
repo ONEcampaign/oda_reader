@@ -430,6 +430,20 @@ CRS and Multisystem also carry the readable id OECD appends to their dataflow an
 
 Online, `release()` reads the token of the file OECD publishes now and downloads nothing. With `offline=True` it returns the cached copy's token.
 
+`oda_reader.release_info(dataset)` returns the release published now as a frozen `ReleaseInfo`, for a program that watches for new releases. It asks the OECD on every call, downloads nothing and uses nothing cached:
+
+- `url` is the file's address in the OECD's annotations.
+- `release` is the file's token.
+- `label_release` is a readable id, or `None` when the source has none, as always for DAC1, DAC2A and DAC2B.
+- `last_modified` is the time (UTC) in the OECD's `Last-Modified` header for the file, or `None` without a readable one.
+- `source` is `"oecd"`, or `"mirror"` when the OECD refused the request and the [bulk-file mirror](#bulk-file-mirror) gave the token.
+
+Use `release` and `last_modified` to tell whether the file changed. From the OECD, `label_release` is the release its annotation label announces, which can change before or after the file does. From the mirror, it is the id recorded with the copy.
+
+Either source can give an older file than one you have seen, and the mirror can lag the OECD, so compare `last_modified` before you treat a new token as a newer file. The OECD's edge caches can also serve an older file at `url` than the one `release` names. If you download from `url` yourself, check the token of the copy you get. `scan()` does this for you: its `release` is the token of the file it returns.
+
+When neither source gives a token, `release_info()` raises `ConnectionError`.
+
 ### Options
 
 `scan()` and `release()` take the same keyword arguments:

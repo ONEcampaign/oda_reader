@@ -29,12 +29,14 @@ from oda_reader._cache.legacy import enable_cache as _impl_enable_cache
 from oda_reader._logging import install_legacy_logger_name
 from oda_reader._tables import (
     BulkFileInfo,
+    ReleaseInfo,
     ScannedTable,
     TableLease,
     cache_info,
     label_release,
     lease,
     release,
+    release_info,
     scan,
 )
 from oda_reader.aiddata import download_aiddata
@@ -189,6 +191,8 @@ __all__ = [
     "lease",
     "release",
     "label_release",
+    "release_info",
+    "ReleaseInfo",
     "ScannedTable",
     "TableLease",
     # Cache configuration
