@@ -17,6 +17,7 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+import requests
 
 import oda_reader
 from oda_reader import (
@@ -1149,13 +1150,20 @@ class TestReleaseInfo:
         assert [r.name for r in caplog.records] == ["oda_reader.download.mirror"]
         host.download.assert_not_called()
 
-    def test_ignores_a_newer_cached_copy(self, host, mirror_copy):
+    @pytest.mark.parametrize("refused", [False, True])
+    def test_ignores_a_newer_cached_copy(self, host, mirror_copy, refused):
         host.last_modified = "Fri, 09 Oct 2026 08:00:00 GMT"
         scan("dac1")
-        host.challenged.add("dac1")
+        if refused:
+            host.challenged.add("dac1")
+        else:
+            host.tokens["dac1"] = "etag-dac1-0"
+            host.last_modified = "Mon, 05 Oct 2026 08:00:00 GMT"
 
         assert release("dac1") == "etag-dac1-1"
-        assert release_info("dac1").release == mirror_copy.token
+        assert release_info("dac1").release == (
+            mirror_copy.token if refused else "etag-dac1-0"
+        )
 
     def test_probe_failure_without_a_refusal_raises(self, host, mirror_copy):
         host.tokens["dac1"] = None
@@ -1179,14 +1187,28 @@ class TestReleaseInfo:
         with pytest.raises(ConnectionError):
             release_info("dac1")
 
-    @pytest.mark.parametrize("refresh", [False, True])
-    def test_refresh_reads_past_the_caches(self, host, refresh):
-        release_info("crs", refresh=refresh)
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            requests.exceptions.ReadTimeout(),
+            requests.exceptions.ConnectionError(),
+            RuntimeError(),
+        ],
+        ids=["timeout", "no connection", "no url"],
+    )
+    def test_annotations_that_give_no_url_raise(self, host, failure):
+        host.resolve.side_effect = failure
 
-        assert host.resolve.call_args.kwargs["bypass_annotation_cache"] is refresh
+        with pytest.raises(ConnectionError):
+            release_info("dac1")
+
+    def test_reads_past_the_caches(self, host):
+        release_info("crs")
+
+        assert host.resolve.call_args.kwargs["bypass_annotation_cache"] is True
         # A stamp to the second is this call's own; one to the hour is shared.
         stamp = host.probe.call_args.kwargs["stamp"]
-        assert len(stamp) == len(edge_stamp(to_the_second=refresh))
+        assert len(stamp) == len(edge_stamp(to_the_second=True))
 
     def test_unknown_dataset_raises(self, host):
         with pytest.raises(ValueError):

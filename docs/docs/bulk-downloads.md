@@ -430,15 +430,15 @@ CRS and Multisystem also carry the readable id OECD appends to their dataflow an
 
 Online, `release()` reads the token of the file OECD publishes now and downloads nothing. With `offline=True` it returns the cached copy's token.
 
-`oda_reader.release_info(dataset)` returns the release published now as a frozen `ReleaseInfo`, for a program that watches for new releases. It downloads nothing and does not read the bulk file cache, so earlier downloads do not change the answer. Its fields all come from the source it names:
+`oda_reader.release_info(dataset)` returns the release published now as a frozen `ReleaseInfo`, for a program that watches for new releases. It asks the OECD on every call, downloads nothing and uses nothing cached:
 
-- `url` is the file's OECD address.
+- `url` is the file's address in the OECD's annotations.
 - `release` is its token.
-- `label_release` is its readable id, or `None` for DAC1, DAC2A and DAC2B.
+- `label_release` is its readable id, or `None` when the source has none, as always for DAC1, DAC2A and DAC2B.
 - `last_modified` is the time (UTC) in the OECD's `Last-Modified` header for the file, or `None` without a readable one.
 - `source` is `"oecd"`, or `"mirror"` when the OECD refused the request and the [bulk-file mirror](#bulk-file-mirror) gave the token.
 
-The mirror can lag the OECD, so compare `last_modified` before you treat a new token from it as a newer file. When neither source gives a token, `release_info()` raises `ConnectionError`. `refresh=True` bypasses the cached annotations and the OECD's own caches.
+The token, id and time all come from the source named. Either source can give an older file than one you have seen, and the mirror can lag the OECD, so compare `last_modified` before you treat a new token as a newer file. When neither source gives a token, `release_info()` raises `ConnectionError`.
 
 ### Options
 

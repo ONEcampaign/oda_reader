@@ -31,6 +31,7 @@ from types import TracebackType
 import pyarrow as pa
 import pyarrow.csv as pacsv
 import pyarrow.parquet as pq
+import requests
 from filelock import FileLock
 
 from oda_reader._cache.config import get_bulk_cache_dir
@@ -173,11 +174,13 @@ class BulkFileInfo:
 class ReleaseInfo:
     """The release of a bulk dataset published now, as `release_info` read it.
 
-    Every field comes from the one source named in `source`, so an older mirror
-    copy does not carry the date or label of OECD's newer file.
+    `release`, `label_release` and `last_modified` come from the one source named
+    in `source`, so an older mirror copy does not carry the date or label of
+    OECD's newer file. Either source can give an older file than one seen
+    before: compare `last_modified` before taking a new token for a newer file.
 
     Attributes:
-        url: The OECD URL of the file, whichever source answered.
+        url: The file's URL in OECD's annotations, whichever source answered.
         release: The file's release token. See `release`.
         label_release: The readable release id of the file, such as
             ``"v20260803"``, or ``None`` when the source gives none. DAC1,
@@ -440,21 +443,19 @@ def release(
     return _cached_release(manager, found, dataset=dataset, url=url)
 
 
-def release_info(dataset: ScanDataset, *, refresh: bool = False) -> ReleaseInfo:
+def release_info(dataset: ScanDataset) -> ReleaseInfo:
     """Return the token, date, label and source of the release published now.
 
-    Reads what `release` reads online, with the same requests and the same
-    rule for the mirror: it stands in only when OECD's file host refuses the
-    request with a Cloudflare challenge, a 403 or a 429. The bulk file cache is
-    neither read nor written, so the answer does not depend on what was
-    downloaded before, and nothing is downloaded. A warning is logged when the mirror's
-    release id is older than the one in OECD's annotation label.
+    Asks OECD on every call, as ``release(dataset, refresh=True)`` does, and
+    follows the same rule for the mirror: it stands in only when OECD's file
+    host refuses the request with a Cloudflare challenge, a 403 or a 429. No
+    cached annotations or bulk files are used, so the answer does not depend
+    on earlier calls, and nothing is downloaded. A warning is logged when the
+    mirror's release id is older than the one in OECD's annotation label.
 
     Args:
         dataset: ``"dac1"``, ``"dac2a"``, ``"dac2b"``, ``"crs"`` or
             ``"multisystem"``.
-        refresh: If True, bypass the cached dataflow annotations and the
-            OECD's own caches.
 
     Returns:
         ReleaseInfo: The release, and whether OECD or the mirror gave it.
@@ -462,13 +463,20 @@ def release_info(dataset: ScanDataset, *, refresh: bool = False) -> ReleaseInfo:
     Raises:
         ValueError: If `dataset` is not one of the five names, or if
             ``ODA_READER_BULK_MIRROR`` is not ``off`` or an https base URL.
-        RuntimeError: If OECD's annotations list no URL for the dataset.
-        ConnectionError: If OECD's file host gives no token, as when the
+        ConnectionError: If OECD's annotations cannot be read or list no URL
+            for the dataset, if its file host gives no token, as when the
             request times out, or if it refuses the request and the mirror is
             off, cannot be read or holds no copy of the file.
     """
     _check_dataset(dataset)
-    url, label_release_id, probe, m = _look_up_release(dataset, refresh=refresh)
+    try:
+        url, label_release_id, probe, m = _look_up_release(dataset, refresh=True)
+    # _resolve_bulk_file raises RuntimeError when no annotation gives a URL,
+    # which an outage of OECD's API also leads to.
+    except (requests.RequestException, RuntimeError) as error:
+        raise ConnectionError(
+            f"OECD's dataflow annotations gave no URL for {dataset!r}: {error}"
+        ) from error
     if probe.token is not None:
         return ReleaseInfo(
             url=url,
@@ -480,7 +488,7 @@ def release_info(dataset: ScanDataset, *, refresh: bool = False) -> ReleaseInfo:
     if m is None:
         raise ConnectionError(
             f"OECD's file host refused the request for the version of {url}, and "
-            "the bulk-file mirror gave no copy of it"
+            "the bulk-file mirror is off, unreadable or has no copy of it"
             if probe.refused
             else f"OECD's file host gave no version of {url}"
         )

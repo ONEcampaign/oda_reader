@@ -6,8 +6,8 @@
   a `ReleaseInfo` with the file's OECD address, release token, readable release id and `Last-Modified`
   time, and whether the OECD or the bulk-file mirror gave them. A program that watches for new
   releases can use it to tell a newer file from an older mirror copy. It uses the mirror when
-  `release()` does, downloads nothing and does not read the bulk file cache. It raises `ConnectionError` when
-  neither source gives a token.
+  `release()` does, asks the OECD on every call and downloads nothing. It raises `ConnectionError`
+  when neither source gives a token.
 
 ## 1.18.2 (2026-12-19)
 
